@@ -6,8 +6,10 @@ use std::path::{Path, PathBuf};
 /// Runtime settings for the discrete PC1 capture sender.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Config {
-    /// Destination UDP address on PC2 (`ip:port`).
+    /// Destination UDP address on PC2 (`"auto"` for LAN discovery, or `"ip:port"`).
     pub pc2_addr: String,
+    /// UDP port used during automatic LAN discovery.
+    pub port: u16,
     /// Square center-crop side length in pixels.
     pub side: u32,
     /// Target capture/send rate in frames per second.
@@ -19,7 +21,8 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
-            pc2_addr: "192.168.1.100:29736".to_owned(),
+            pc2_addr: "auto".to_owned(),
+            port: 29736,
             side: 736,
             target_fps: 60,
             display: 0,
@@ -53,6 +56,11 @@ impl Config {
             let val = v.trim().trim_matches('"');
             match key {
                 "pc2_addr" if !val.is_empty() => self.pc2_addr = val.to_owned(),
+                "port" => {
+                    if let Ok(n) = val.parse::<u16>() {
+                        self.port = n;
+                    }
+                }
                 "side" => {
                     if let Ok(n) = val.parse::<u32>() {
                         self.side = n;
@@ -80,6 +88,11 @@ impl Config {
                 "--pc2" => {
                     if let Some(v) = iter.next() {
                         self.pc2_addr = v;
+                    }
+                }
+                "--port" => {
+                    if let Some(v) = iter.next().and_then(|s| s.parse().ok()) {
+                        self.port = v;
                     }
                 }
                 "--fps" => {
@@ -121,10 +134,12 @@ mod tests {
     #[test]
     fn parses_config_text_and_cli_overrides() {
         let mut cfg = Config::default();
+        assert_eq!(cfg.pc2_addr, "auto");
         cfg.apply_text(
             r#"
             # comment
             pc2_addr = "10.0.0.2:30000"
+            port = 29736
             side = 736
             target_fps = 45
             display = 1

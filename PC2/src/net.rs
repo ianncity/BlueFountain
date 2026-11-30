@@ -1,13 +1,16 @@
 //! UDP chunked latest-frame-wins receiver matching PC1's `BF01` wire format.
 
 use std::io;
-use std::net::UdpSocket;
+use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
 use std::os::windows::io::AsRawSocket;
 use std::time::{Duration, Instant};
 
 use windows::Win32::Networking::WinSock::{SOCKET, SOL_SOCKET, SO_RCVBUF, setsockopt};
 
 pub const MAGIC: [u8; 4] = *b"BF01";
+pub const DISCOVER_QUERY: &[u8] = b"BFD1?";
+pub const DISCOVER_REPLY: &[u8] = b"BFD1!";
+pub const DISCOVER_MULTICAST: Ipv4Addr = Ipv4Addr::new(239, 255, 77, 88);
 pub const HEADER_BYTES: usize = 32;
 pub const MAX_DATAGRAM_BYTES: usize = 1400;
 pub const CHUNK_DATA_BYTES: usize = MAX_DATAGRAM_BYTES - HEADER_BYTES;
@@ -98,10 +101,11 @@ pub struct UdpFrameReceiver {
 }
 
 impl UdpFrameReceiver {
-    /// Binds `listen_addr` with a 4 MiB OS receive buffer to absorb 60+ FPS bursts cleanly.
+    /// Binds `listen_addr` with a 4 MiB OS receive buffer and joins LAN discovery multicast.
     pub fn bind(listen_addr: &str, side: u32) -> io::Result<Self> {
         let socket = UdpSocket::bind(listen_addr)?;
         set_recv_buffer_size(&socket, 4 * 1024 * 1024);
+        let _ = socket.join_multicast_v4(&DISCOVER_MULTICAST, &Ipv4Addr::UNSPECIFIED);
         socket.set_read_timeout(Some(Duration::from_millis(20)))?;
         let raw_cap = (side * side * 3) as usize + 65_536;
         let slots = (0..SLOTS).map(|_| FrameSlot::with_capacity(raw_cap)).collect();
@@ -115,11 +119,15 @@ impl UdpFrameReceiver {
         })
     }
 
-    /// Blocks briefly for at least one frame, then drains the socket so `rgb_out` holds
-    /// the latest complete frame received in RAM. Returns `Ok(None)` on read timeout.
+    pub fn local_addr(&self) -> io::Result<SocketAddr> {
+        self.socket.local_addr()
+    }
+
+    /// Blocks briefly for at least one packet, answers LAN discovery pings (`BFD1?`),
+    /// then drains the socket so `rgb_out` holds the latest complete frame received in RAM.
     pub fn recv_latest(&mut self, rgb_out: &mut [u8]) -> io::Result<Option<ReceivedMeta>> {
-        let n = match self.socket.recv(&mut self.pkt_buf) {
-            Ok(n) => n,
+        let (n, peer) = match self.socket.recv_from(&mut self.pkt_buf) {
+            Ok(v) => v,
             Err(e)
                 if e.kind() == io::ErrorKind::WouldBlock
                     || e.kind() == io::ErrorKind::TimedOut =>
@@ -129,14 +137,14 @@ impl UdpFrameReceiver {
             Err(e) => return Err(e),
         };
 
-        let mut latest = self.ingest_packet(n, rgb_out);
+        let mut latest = self.handle_datagram(n, peer, rgb_out);
 
         // Drain any already-queued packets non-blockingly so we never lag behind.
         self.socket.set_nonblocking(true)?;
         let drain_res = loop {
-            match self.socket.recv(&mut self.pkt_buf) {
-                Ok(m) => {
-                    if let Some(meta) = self.ingest_packet(m, rgb_out) {
+            match self.socket.recv_from(&mut self.pkt_buf) {
+                Ok((m, p)) => {
+                    if let Some(meta) = self.handle_datagram(m, p, rgb_out) {
                         latest = Some(meta);
                     }
                 }
@@ -149,6 +157,19 @@ impl UdpFrameReceiver {
         drain_res?;
 
         Ok(latest)
+    }
+
+    fn handle_datagram(
+        &mut self,
+        len: usize,
+        peer: SocketAddr,
+        rgb_out: &mut [u8],
+    ) -> Option<ReceivedMeta> {
+        if len >= DISCOVER_QUERY.len() && &self.pkt_buf[..DISCOVER_QUERY.len()] == DISCOVER_QUERY {
+            let _ = self.socket.send_to(DISCOVER_REPLY, peer);
+            return None;
+        }
+        self.ingest_packet(len, rgb_out)
     }
 
     /// Feeds one raw UDP packet into the reassembler, decoding into `rgb_out` if it completes
@@ -315,5 +336,24 @@ mod tests {
         // Older seq 9 must be rejected immediately
         rx.pkt_buf[4..12].copy_from_slice(&9u64.to_le_bytes());
         assert!(rx.ingest_packet(HEADER_BYTES + 1, &mut out).is_none());
+    }
+
+    #[test]
+    fn responds_to_lan_discovery_probe() {
+        let mut rx = UdpFrameReceiver::bind("127.0.0.1:0", 64).unwrap();
+        let listen = rx.local_addr().unwrap();
+        let mut dummy = vec![0u8; 64 * 64 * 3];
+
+        let client = UdpSocket::bind("127.0.0.1:0").unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_millis(200)))
+            .unwrap();
+        client.send_to(DISCOVER_QUERY, listen).unwrap();
+
+        assert!(rx.recv_latest(&mut dummy).unwrap().is_none());
+        let mut reply = [0u8; 16];
+        let (n, peer) = client.recv_from(&mut reply).unwrap();
+        assert_eq!(&reply[..n], DISCOVER_REPLY);
+        assert_eq!(peer.port(), listen.port());
     }
 }

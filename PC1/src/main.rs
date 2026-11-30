@@ -1,15 +1,16 @@
-//! PC1 discrete RAM-only center-crop UDP frame sender.
+//! PC1 discrete RAM-only center-crop UDP frame sender with automatic LAN discovery.
 
 mod capture;
 mod config;
 mod net;
 
+use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use capture::{CaptureStatus, DxgiCapture};
 use config::Config;
-use net::{FrameMeta, UdpFrameSender};
+use net::{FrameMeta, UdpFrameSender, discover_pc2_once};
 use windows::Win32::Media::{timeBeginPeriod, timeEndPeriod};
 use windows::Win32::System::Console::SetConsoleCtrlHandler;
 use windows::core::BOOL;
@@ -36,6 +37,26 @@ impl Drop for TimerPeriodGuard {
     }
 }
 
+fn resolve_pc2_target(cfg: &Config) -> Option<SocketAddr> {
+    if !cfg.pc2_addr.eq_ignore_ascii_case("auto") {
+        match cfg.pc2_addr.parse::<SocketAddr>() {
+            Ok(addr) => return Some(addr),
+            Err(e) => {
+                eprintln!("Invalid pc2_addr '{}': {e}", cfg.pc2_addr);
+                std::process::exit(1);
+            }
+        }
+    }
+
+    println!("Discovering PC2 on LAN (UDP port {})...", cfg.port);
+    while RUNNING.load(Ordering::Relaxed) {
+        if let Some(addr) = discover_pc2_once(cfg.port, Duration::from_millis(500)) {
+            return Some(addr);
+        }
+    }
+    None
+}
+
 fn main() {
     let cfg = Config::load();
     unsafe {
@@ -43,13 +64,15 @@ fn main() {
     }
     let _timer_guard = TimerPeriodGuard::new();
 
-    let raw_bytes = (cfg.side * cfg.side * 3) as usize;
-    let mut rgb_buf = vec![0u8; raw_bytes];
+    let Some(pc2_addr) = resolve_pc2_target(&cfg) else {
+        return;
+    };
 
-    let mut sender = match UdpFrameSender::connect(&cfg.pc2_addr, raw_bytes) {
+    let raw_bytes = (cfg.side * cfg.side * 3) as usize;
+    let mut sender = match UdpFrameSender::connect_addr(pc2_addr, raw_bytes) {
         Ok(s) => s,
         Err(e) => {
-            eprintln!("failed to open UDP socket to {}: {e}", cfg.pc2_addr);
+            eprintln!("Failed to open UDP socket to {pc2_addr}: {e}");
             std::process::exit(1);
         }
     };
@@ -67,10 +90,16 @@ fn main() {
         }
     };
 
+    let mut rgb_buf = vec![0u8; raw_bytes];
     let (fw, fh) = capturer.full_dimensions();
     println!(
         "PC1 sender active -> {} | {}x{} crop {}x{} @ {} Hz (RAM-only)",
-        cfg.pc2_addr, fw, fh, cfg.side, cfg.side, cfg.target_fps
+        sender.target_addr(),
+        fw,
+        fh,
+        cfg.side,
+        cfg.side,
+        cfg.target_fps
     );
 
     let frame_period = Duration::from_secs_f64(1.0 / cfg.target_fps as f64);
@@ -93,7 +122,6 @@ fn main() {
         match capturer.capture_center(wait_ms, &mut rgb_buf) {
             Ok(CaptureStatus::Updated) => {}
             Ok(CaptureStatus::Unchanged) => {
-                // Keepalive at ~10 Hz when screen is static so PC2 tracks link health cleanly.
                 if seq == 0 || last_send.elapsed() < Duration::from_millis(100) {
                     continue;
                 }

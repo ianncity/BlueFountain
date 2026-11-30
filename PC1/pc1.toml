@@ -1,11 +1,14 @@
 # PC1 DXGI Center-Crop UDP Sender Configuration
-# Address of PC2 listening UDP socket:
-pc2_addr = "192.168.1.100:29736"
+# Destination ("auto" discovers PC2 automatically on LAN, or specify "<IP>:29736"):
+pc2_addr = "auto"
+
+# UDP discovery/stream port used when pc2_addr = "auto":
+port = 29736
 
 # Square center ROI side length in pixels (must match PC2 model input size):
 side = 736
 
-# Maximum capture/send rate in Hz (keeps CPU/LAN overhead low & latency minimal):
+# Maximum capture/send rate in Hz:
 target_fps = 60
 
 # Zero-based monitor index (0 = primary monitor):

@@ -1,10 +1,16 @@
-//! MTU-safe UDP chunked frame sender with pre-allocated reusable buffers.
+//! MTU-safe UDP chunked frame sender + automatic LAN discovery (`BFD1?`/`BFD1!`).
 
 use std::io;
-use std::net::UdpSocket;
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
+use std::time::Duration;
 
 /// Wire magic identifying BlueFountain v1 frame chunks (`"BF01"`).
 pub const MAGIC: [u8; 4] = *b"BF01";
+/// Discovery probe / reply markers.
+pub const DISCOVER_QUERY: &[u8] = b"BFD1?";
+pub const DISCOVER_REPLY: &[u8] = b"BFD1!";
+pub const DISCOVER_MULTICAST: Ipv4Addr = Ipv4Addr::new(239, 255, 77, 88);
+
 /// Fixed binary header size per UDP datagram.
 pub const HEADER_BYTES: usize = 32;
 /// Maximum UDP datagram payload size (conservative IPv4 Ethernet MTU safety).
@@ -27,21 +33,27 @@ pub struct FrameMeta {
 /// Sends compressed RGB frames over UDP without per-frame heap allocations.
 pub struct UdpFrameSender {
     socket: UdpSocket,
+    target_addr: SocketAddr,
     compressed: Vec<u8>,
     packet: Vec<u8>,
 }
 
 impl UdpFrameSender {
-    /// Creates a connected non-blocking-style UDP socket targeting `pc2_addr`.
-    pub fn connect(pc2_addr: &str, max_raw_bytes: usize) -> io::Result<Self> {
+    /// Creates a connected UDP sender targeting `pc2_addr`.
+    pub fn connect_addr(pc2_addr: SocketAddr, max_raw_bytes: usize) -> io::Result<Self> {
         let socket = UdpSocket::bind("0.0.0.0:0")?;
         socket.connect(pc2_addr)?;
         let cap = lz4_flex::block::get_maximum_output_size(max_raw_bytes) + 4;
         Ok(Self {
             socket,
+            target_addr: pc2_addr,
             compressed: Vec::with_capacity(cap),
             packet: Vec::with_capacity(MAX_DATAGRAM_BYTES),
         })
+    }
+
+    pub fn target_addr(&self) -> SocketAddr {
+        self.target_addr
     }
 
     /// Compresses `rgb` in RAM and transmits it as MTU-safe UDP chunks.
@@ -61,6 +73,30 @@ impl UdpFrameSender {
             sent_bytes += self.socket.send(&self.packet)?;
         }
         Ok(sent_bytes)
+    }
+}
+
+/// Broadcasts/multicasts `BFD1?` on `port` and waits up to `timeout` for PC2's `BFD1!` reply.
+pub fn discover_pc2_once(port: u16, timeout: Duration) -> Option<SocketAddr> {
+    let sock = UdpSocket::bind("0.0.0.0:0").ok()?;
+    let _ = sock.set_broadcast(true);
+    let _ = sock.set_read_timeout(Some(timeout));
+
+    let targets = [
+        SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::BROADCAST, port)),
+        SocketAddr::V4(SocketAddrV4::new(DISCOVER_MULTICAST, port)),
+        SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port)),
+    ];
+    for addr in targets {
+        let _ = sock.send_to(DISCOVER_QUERY, addr);
+    }
+
+    let mut buf = [0u8; 32];
+    let (n, peer) = sock.recv_from(&mut buf).ok()?;
+    if n >= DISCOVER_REPLY.len() && &buf[..DISCOVER_REPLY.len()] == DISCOVER_REPLY {
+        Some(peer)
+    } else {
+        None
     }
 }
 
@@ -124,5 +160,25 @@ mod tests {
         assert_eq!(u16::from_le_bytes(pkt[20..22].try_into().unwrap()), 2560);
         assert_eq!(u16::from_le_bytes(pkt[22..24].try_into().unwrap()), 1440);
         assert_eq!(u16::from_le_bytes(pkt[24..26].try_into().unwrap()), 736);
+    }
+
+    #[test]
+    fn discovers_responder_over_localhost() {
+        let srv = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let port = srv.local_addr().unwrap().port();
+        srv.set_read_timeout(Some(Duration::from_millis(300))).unwrap();
+
+        let h = std::thread::spawn(move || {
+            let mut buf = [0u8; 32];
+            if let Ok((n, peer)) = srv.recv_from(&mut buf)
+                && &buf[..n] == DISCOVER_QUERY
+            {
+                let _ = srv.send_to(DISCOVER_REPLY, peer);
+            }
+        });
+
+        let found = discover_pc2_once(port, Duration::from_millis(300));
+        let _ = h.join();
+        assert_eq!(found.map(|a| a.port()), Some(port));
     }
 }

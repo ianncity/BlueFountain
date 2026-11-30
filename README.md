@@ -17,13 +17,13 @@ Dual-PC real-time vision, per-tracklet temporal memory, ABCurves motion planning
 ## Quick Setup
 
 ### 1. PC1 (Game PC)
-Edit `PC1/pc1.toml` with PC2's LAN IP (`pc2_addr = "<PC2_IP>:29736"`), build with `cargo build --release`, and run `pc1_sender.exe`.
+Build with `cargo build --release` in `PC1/` and run `pc1_sender.exe`. By default (`pc2_addr = "auto"` in `PC1/pc1.toml`), PC1 automatically discovers PC2 on the LAN over UDP port `29736` (zero IP config needed).
 
 ### 2. PC2 (Windows 10 Laptop)
-Ensure Windows stays active when the lid is closed (one-time admin/user power config):
+Ensure Windows stays active when the lid is closed (one-time power config):
 ```powershell
 powercfg /setacvalueindex SCHEME_CURRENT SUB_BUTTONS LIDACTION 0
 powercfg /setdcvalueindex SCHEME_CURRENT SUB_BUTTONS LIDACTION 0
 powercfg /setactive SCHEME_CURRENT
 ```
-Plug the mouse through the **MAKCU** board connected to PC2, configure `PC2/pc2.toml` if needed, place `pc2_controller.exe` alongside `abcurves.dll`, `DirectML.dll`, `pc2.toml`, and `model/detector.onnx`, and run `pc2_controller.exe`.
+Plug the mouse through the **MAKCU** board connected to PC2, place `pc2_controller.exe` alongside `abcurves.dll`, `DirectML.dll`, `pc2.toml`, and `model/detector.onnx`, and run `pc2_controller.exe` (allow Windows Firewall private-network UDP port `29736` on PC2 so auto-discovery succeeds).
