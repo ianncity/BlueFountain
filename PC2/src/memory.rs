@@ -23,7 +23,8 @@ const TRACK_CAP: usize = 32;
 pub struct AimOutput {
     /// Capture-space pixel offset from screen center `(side/2, side/2)` after velocity lead.
     pub error_px: Point,
-    /// Smoothed world target velocity in capture pixels/sec for smooth inter-frame tracking.
+    /// Smoothed world target velocity in capture pixels/sec (validated by unit tests).
+    #[cfg_attr(not(test), allow(dead_code))]
     pub vel_px_s: Point,
     /// Active track ID.
     pub track_id: u64,

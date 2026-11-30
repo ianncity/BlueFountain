@@ -126,9 +126,9 @@ impl Default for CurveConfig {
         Self {
             commitment_ms: 16,
             seed_hfov_deg: 83.0,
-            deadband_enter_px: 2.0,
-            deadband_exit_px: 3.2,
-            lead_ms: 28.0,
+            deadband_enter_px: 0.0,
+            deadband_exit_px: 0.0,
+            lead_ms: 0.0,
             max_lead_px: 36.0,
         }
     }

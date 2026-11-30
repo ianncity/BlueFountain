@@ -38,11 +38,10 @@ init_counts_per_px = 1.15
 commitment_ms = 16
 # Nominal perspective HFOV seed in degrees for pixel->angular conversion (adaptive via X/Y scale):
 seed_hfov_deg = 83.0
-# Small deadband around crosshair to eliminate micro-jitter (in capture pixels):
-deadband_enter_px = 2.0
-deadband_exit_px = 3.2
-# Lead compensation for frame pipeline + serial latency (milliseconds):
-lead_ms = 28.0
+# Optional manual deadband / lead overrides (0.0 lets native ABCurves handle settling & pursuit directly):
+deadband_enter_px = 0.0
+deadband_exit_px = 0.0
+lead_ms = 0.0
 max_lead_px = 36.0
 
 [makcu]

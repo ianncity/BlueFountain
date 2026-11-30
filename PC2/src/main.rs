@@ -388,7 +388,6 @@ fn main() {
             captured_at: meta.receipt_at.unwrap_or_else(Instant::now),
             target: aim.map(|a| ObservationTarget {
                 error_px: a.error_px,
-                vel_px_s: a.vel_px_s,
                 counts_per_px: a.counts_per_px,
                 full_width: a.full_width,
             }),

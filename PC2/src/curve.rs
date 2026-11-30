@@ -1,7 +1,6 @@
 //! ABCurves ContinuousPlanner integration with inter-frame smooth tracking & 1 kHz stepping.
 
 use std::collections::VecDeque;
-use std::time::Instant;
 
 use abcurves_native::{
     COMMON_RADIANS_PER_COUNT, Model, ObservationOrdering, Planner, PlannerOptions, Sample,
@@ -12,28 +11,16 @@ use crate::config::CurveConfig;
 use crate::types::Point;
 
 const PI_F64: f64 = std::f64::consts::PI;
-const STATIONARY_SPEED_PX_S: f32 = 18.0;
 
 /// Target payload fed from vision thread to `CurveSession`.
 #[derive(Clone, Copy, Debug)]
 pub struct ObservationTarget {
     pub error_px: Point,
-    pub vel_px_s: Point,
     pub counts_per_px: Point,
     pub full_width: u16,
 }
 
-#[derive(Clone, Copy, Debug)]
-struct InterpState {
-    base_err_px: Point,
-    vel_px_s: Point,
-    counts_per_px: Point,
-    full_width: u16,
-    base_at: Instant,
-    sent_since_base: Point,
-}
-
-/// Stateful per-session trajectory generator backed by `abcurves.dll`.
+/// Stateful per-session trajectory generator backed purely by `abcurves.dll` (`Planner` + `SegmentController`).
 pub struct CurveSession<'a> {
     ctrl: SegmentController<'a>,
     cfg: CurveConfig,
@@ -41,14 +28,12 @@ pub struct CurveSession<'a> {
     tick_us: i64,
     last_receipt_us: i64,
     last_capture_us: i64,
-    on_target: bool,
     had_target: bool,
     miss_streak: u32,
     rem_x: f64,
     rem_y: f64,
     last_dev_scale: Point,
     last_full_width: u16,
-    interp: Option<InterpState>,
 }
 
 impl<'a> CurveSession<'a> {
@@ -87,18 +72,16 @@ impl<'a> CurveSession<'a> {
             tick_us: 0,
             last_receipt_us: 0,
             last_capture_us: 0,
-            on_target: false,
             had_target: false,
             miss_streak: 0,
             rem_x: 0.0,
             rem_y: 0.0,
             last_dev_scale: Point::new(1.15, 1.15),
             last_full_width: 2560,
-            interp: None,
         })
     }
 
-    /// Resets session timestamps, virtual origin, and interpolation state on gate release.
+    /// Resets session timestamps and pending observations cleanly on gate release.
     pub fn reset(&mut self) {
         let _ = self.ctrl.clear_pending_observations();
         let _ = self.ctrl.reset_segment_session();
@@ -106,12 +89,10 @@ impl<'a> CurveSession<'a> {
         self.tick_us = 0;
         self.last_receipt_us = 0;
         self.last_capture_us = 0;
-        self.on_target = false;
         self.had_target = false;
         self.miss_streak = 0;
         self.rem_x = 0.0;
         self.rem_y = 0.0;
-        self.interp = None;
     }
 
     /// Submits a fresh visual target observation (or explicit loss if `target` is `None`).
@@ -123,14 +104,12 @@ impl<'a> CurveSession<'a> {
         match target {
             None => {
                 self.miss_streak = self.miss_streak.saturating_add(1);
-                self.interp = None;
                 if self.had_target && self.miss_streak >= 3 {
                     let (capture_us, receipt_us) = self.aligned_timestamps(obs_age_us)?;
                     self.ctrl
                         .unavailable(capture_us, receipt_us, false)
                         .map_err(|e| format!("unavailable: {e}"))?;
                     self.had_target = false;
-                    self.on_target = false;
                     self.last_receipt_us = receipt_us;
                     self.last_capture_us = capture_us;
                 }
@@ -138,52 +117,18 @@ impl<'a> CurveSession<'a> {
             }
             Some(tgt) => {
                 self.miss_streak = 0;
-                self.interp = Some(InterpState {
-                    base_err_px: tgt.error_px,
-                    vel_px_s: tgt.vel_px_s,
-                    counts_per_px: tgt.counts_per_px,
-                    full_width: tgt.full_width,
-                    base_at: Instant::now(),
-                    sent_since_base: Point::default(),
-                });
                 self.submit_target(tgt, obs_age_us)
             }
         }
     }
 
-    /// Consumes the next 1 ms trajectory sample and converts it into calibrated integer
-    /// MAKCU mouse counts `(dx, dy)` (Y-down), preserving fractional remainders.
-    /// Between 30 Hz detection frames, predicts continuous moving-target progression before each segment.
+    /// Consumes the next 1 ms ABCurves trajectory sample and converts it into calibrated integer
+    /// MAKCU mouse counts `(dx, dy)` (Y-down), preserving sub-count fractional remainders.
     pub fn step_1ms(&mut self) -> Result<(i32, i32), String> {
         if self.samples.is_empty() {
-            if !self.had_target && self.interp.is_none() {
+            if !self.had_target {
                 return Ok((0, 0));
             }
-            if let Some(st) = self.interp {
-                let speed = (st.vel_px_s.x * st.vel_px_s.x + st.vel_px_s.y * st.vel_px_s.y).sqrt();
-                let dt_s = st.base_at.elapsed().as_secs_f32();
-                if dt_s > 0.055 {
-                    self.interp = None;
-                } else if speed >= STATIONARY_SPEED_PX_S && dt_s >= 0.008 {
-                    // Feed smooth inter-frame prediction while waiting up to ~55ms for next GPU frame.
-                    let moved_px_x = st.sent_since_base.x / st.counts_per_px.x.max(0.15);
-                    let moved_px_y = st.sent_since_base.y / st.counts_per_px.y.max(0.15);
-                    let pred_err = Point::new(
-                        st.base_err_px.x + st.vel_px_s.x * dt_s - moved_px_x,
-                        st.base_err_px.y + st.vel_px_s.y * dt_s - moved_px_y,
-                    );
-                    let _ = self.submit_target(
-                        ObservationTarget {
-                            error_px: pred_err,
-                            vel_px_s: st.vel_px_s,
-                            counts_per_px: st.counts_per_px,
-                            full_width: st.full_width,
-                        },
-                        0,
-                    );
-                }
-            }
-
             let seg = self
                 .ctrl
                 .next_segment()
@@ -215,13 +160,7 @@ impl<'a> CurveSession<'a> {
         self.rem_x -= ix as f64;
         self.rem_y -= iy as f64;
 
-        let dx = ix.clamp(-512, 512);
-        let dy = iy.clamp(-512, 512);
-        if let Some(st) = &mut self.interp {
-            st.sent_since_base.x += dx as f32;
-            st.sent_since_base.y += dy as f32;
-        }
-        Ok((dx, dy))
+        Ok((ix.clamp(-512, 512), iy.clamp(-512, 512)))
     }
 
     fn aligned_timestamps(&mut self, obs_age_us: i64) -> Result<(i64, i64), String> {
@@ -233,7 +172,7 @@ impl<'a> CurveSession<'a> {
             .clamp(earliest, latest)
             .max(self.last_receipt_us)
             .min(latest);
-        let safe_age = obs_age_us.clamp(0, 200_000);
+        let safe_age = obs_age_us.clamp(0, 240_000);
         let mut capture_us = (receipt_us - safe_age).max(0);
         if capture_us < self.last_capture_us {
             capture_us = self.last_capture_us.min(receipt_us);
@@ -248,28 +187,8 @@ impl<'a> CurveSession<'a> {
             self.last_full_width = tgt.full_width;
         }
 
-        let dist_px = (tgt.error_px.x * tgt.error_px.x + tgt.error_px.y * tgt.error_px.y).sqrt();
-        let speed = (tgt.vel_px_s.x * tgt.vel_px_s.x + tgt.vel_px_s.y * tgt.vel_px_s.y).sqrt();
-
-        // Only engage deadband when target is nearly stationary so moving targets track smoothly.
-        if speed >= STATIONARY_SPEED_PX_S {
-            self.on_target = false;
-        } else if self.on_target {
-            if dist_px > self.cfg.deadband_exit_px {
-                self.on_target = false;
-            }
-        } else if dist_px < self.cfg.deadband_enter_px {
-            self.on_target = true;
-        }
-
-        let submitted_err = if self.on_target {
-            Point::default()
-        } else {
-            tgt.error_px
-        };
-
         let angular_counts =
-            pixels_to_common_counts(submitted_err, self.last_full_width, self.cfg.seed_hfov_deg);
+            pixels_to_common_counts(tgt.error_px, self.last_full_width, self.cfg.seed_hfov_deg);
 
         self.ctrl
             .relative(angular_counts, capture_us, receipt_us)
@@ -288,10 +207,13 @@ fn focal_px_from_hfov(full_width: u16, hfov_deg: f32) -> f64 {
     w / (2.0 * half.tan().max(0.1))
 }
 
+/// Yaw-first 3D perspective camera angular decomposition matching ABCurves calibration spec.
 fn pixels_to_common_counts(error_px: Point, full_width: u16, hfov_deg: f32) -> Vec2 {
     let focal = focal_px_from_hfov(full_width, hfov_deg);
-    let angle_x = (error_px.x as f64 / focal).atan();
-    let angle_y = (-(error_px.y as f64) / focal).atan();
+    let x = error_px.x as f64 / focal;
+    let y = -(error_px.y as f64) / focal;
+    let angle_x = x.atan();
+    let angle_y = y.atan2((1.0 + x * x).sqrt());
     Vec2 {
         x: angle_x / COMMON_RADIANS_PER_COUNT,
         y: angle_y / COMMON_RADIANS_PER_COUNT,
@@ -332,7 +254,6 @@ mod tests {
             .observe(
                 Some(ObservationTarget {
                     error_px: Point::new(140.0, -30.0),
-                    vel_px_s: Point::default(),
                     counts_per_px: Point::new(1.5, 1.5),
                     full_width: 2560,
                 }),
@@ -384,7 +305,6 @@ mod tests {
                     .observe(
                         Some(ObservationTarget {
                             error_px: Point::new(err_px, 0.0),
-                            vel_px_s: Point::new(target_vel_px_s, 0.0),
                             counts_per_px: Point::new(cpp, cpp),
                             full_width: 2560,
                         }),
@@ -444,7 +364,6 @@ mod tests {
                     .observe(
                         Some(ObservationTarget {
                             error_px: Point::new(rem_x, rem_y),
-                            vel_px_s: Point::default(),
                             counts_per_px: Point::new(cpp, cpp),
                             full_width: 2560,
                         }),
@@ -487,7 +406,6 @@ mod tests {
             .observe(
                 Some(ObservationTarget {
                     error_px: Point::new(120.0, 40.0),
-                    vel_px_s: Point::default(),
                     counts_per_px: Point::new(1.5, 1.5),
                     full_width: 2560,
                 }),
@@ -500,7 +418,6 @@ mod tests {
                 let _ = session.observe(
                     Some(ObservationTarget {
                         error_px: Point::new(120.0, 40.0),
-                        vel_px_s: Point::default(),
                         counts_per_px: Point::new(1.5, 1.5),
                         full_width: 2560,
                     }),
