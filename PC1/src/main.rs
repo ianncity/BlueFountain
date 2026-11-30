@@ -57,6 +57,17 @@ fn resolve_pc2_target(cfg: &Config) -> Option<SocketAddr> {
     None
 }
 
+fn sleep_interruptible(total: Duration) {
+    let start = Instant::now();
+    while RUNNING.load(Ordering::Relaxed) {
+        let elapsed = start.elapsed();
+        if elapsed >= total {
+            break;
+        }
+        std::thread::sleep((total - elapsed).min(Duration::from_millis(40)));
+    }
+}
+
 fn main() {
     let cfg = Config::load();
     unsafe {
@@ -85,7 +96,7 @@ fn main() {
             Ok(c) => break c,
             Err(e) => {
                 eprintln!("DXGI init waiting ({e}); retrying in 1s...");
-                std::thread::sleep(Duration::from_secs(1));
+                sleep_interruptible(Duration::from_secs(1));
             }
         }
     };
@@ -128,7 +139,7 @@ fn main() {
             }
             Err(e) => {
                 eprintln!("DXGI reset ({e}); recovering...");
-                std::thread::sleep(Duration::from_millis(250));
+                sleep_interruptible(Duration::from_millis(250));
                 continue;
             }
         }

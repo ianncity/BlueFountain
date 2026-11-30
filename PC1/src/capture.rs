@@ -13,7 +13,8 @@ use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::{
-    CreateDXGIFactory1, DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_INVALID_CALL,
+    CreateDXGIFactory1, DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_DEVICE_REMOVED,
+    DXGI_ERROR_DEVICE_RESET, DXGI_ERROR_INVALID_CALL, DXGI_ERROR_NOT_CURRENTLY_AVAILABLE,
     DXGI_ERROR_SESSION_DISCONNECTED, DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO,
     IDXGIAdapter, IDXGIFactory1, IDXGIOutput1, IDXGIOutputDuplication, IDXGIResource,
 };
@@ -41,6 +42,7 @@ struct Session {
     staging_fmt: DXGI_FORMAT,
     full_width: u32,
     full_height: u32,
+    has_surface: bool,
     device: ID3D11Device,
 }
 
@@ -97,17 +99,35 @@ impl Session {
         unsafe {
             let factory: IDXGIFactory1 =
                 CreateDXGIFactory1().map_err(|e| format!("CreateDXGIFactory1: {e}"))?;
-            let adapter = factory
-                .EnumAdapters1(0)
-                .map_err(|e| format!("EnumAdapters1: {e}"))?;
-            let output = adapter
-                .EnumOutputs(display)
-                .map_err(|e| format!("EnumOutputs({display}): {e}"))?;
-            let output1: IDXGIOutput1 = output
+
+            // Walk all DXGI adapters and their outputs so multi-GPU / Optimus laptops resolve cleanly.
+            let mut global_idx = 0u32;
+            let mut adapter_idx = 0u32;
+            let (chosen_adapter, chosen_output) = loop {
+                let Ok(adapter) = factory.EnumAdapters1(adapter_idx) else {
+                    return Err(format!("DXGI output index {display} not found"));
+                };
+                let mut out_idx = 0u32;
+                let found = loop {
+                    let Ok(output) = adapter.EnumOutputs(out_idx) else {
+                        break None;
+                    };
+                    if global_idx == display {
+                        break Some(output);
+                    }
+                    global_idx += 1;
+                    out_idx += 1;
+                };
+                if let Some(output) = found {
+                    break (adapter, output);
+                }
+                adapter_idx += 1;
+            };
+
+            let output1: IDXGIOutput1 = chosen_output
                 .cast()
                 .map_err(|e| format!("IDXGIOutput1 cast: {e}"))?;
-
-            let adapter_base: IDXGIAdapter = adapter
+            let adapter_base: IDXGIAdapter = chosen_adapter
                 .cast()
                 .map_err(|e| format!("IDXGIAdapter cast: {e}"))?;
             let mut device = None;
@@ -144,6 +164,7 @@ impl Session {
                 staging_fmt,
                 full_width,
                 full_height,
+                has_surface: false,
                 device,
             })
         }
@@ -170,6 +191,11 @@ impl Session {
             }
         }
         let _guard = FrameReleaseGuard(&self.dupl);
+
+        // Skip hardware-cursor-only updates once an initial desktop frame is captured.
+        if self.has_surface && info.LastPresentTime == 0 && info.AccumulatedFrames == 0 {
+            return Ok(CaptureStatus::Unchanged);
+        }
 
         let Some(res) = resource else {
             return Ok(CaptureStatus::Unchanged);
@@ -242,6 +268,7 @@ impl Session {
             decode_res.map_err(CaptureErr::Fatal)?;
         }
 
+        self.has_surface = true;
         Ok(CaptureStatus::Updated)
     }
 }
@@ -260,6 +287,9 @@ fn is_reset_error(code: HRESULT) -> bool {
     code == DXGI_ERROR_ACCESS_LOST
         || code == DXGI_ERROR_INVALID_CALL
         || code == DXGI_ERROR_SESSION_DISCONNECTED
+        || code == DXGI_ERROR_NOT_CURRENTLY_AVAILABLE
+        || code == DXGI_ERROR_DEVICE_REMOVED
+        || code == DXGI_ERROR_DEVICE_RESET
 }
 
 fn create_staging(

@@ -117,7 +117,7 @@ impl Detector {
         let ep = ort::ep::DirectML::default()
             .with_performance_preference(PerformancePreference::HighPerformance)
             .build();
-        let session = Session::builder(env)
+        let session = match Session::builder(env)
             .map_err(|e| format!("Session::builder: {e}"))?
             .with_optimization_level(GraphOptimizationLevel::Level3)
             .map_err(|e| format!("opt level: {e}"))?
@@ -128,21 +128,43 @@ impl Detector {
             .with_execution_providers([ep])
             .map_err(|e| format!("DirectML EP: {e}"))?
             .commit_from_file(model_path)
-            .map_err(|e| format!("load {}: {e}", model_path.display()))?;
+        {
+            Ok(s) => s,
+            Err(dml_err) => {
+                eprintln!("DirectML EP init failed ({dml_err}); falling back to CPU");
+                Session::builder(env)
+                    .map_err(|e| format!("Session::builder: {e}"))?
+                    .with_optimization_level(GraphOptimizationLevel::Level3)
+                    .map_err(|e| format!("opt level: {e}"))?
+                    .with_parallel_execution(false)
+                    .map_err(|e| format!("sequential execution mode: {e}"))?
+                    .with_intra_threads(cfg.infer_threads)
+                    .map_err(|e| format!("intra threads: {e}"))?
+                    .commit_from_file(model_path)
+                    .map_err(|e| format!("load {}: {e}", model_path.display()))?
+            }
+        };
 
         let mut norm_lut = [0.0f32; 256];
         for (i, slot) in norm_lut.iter_mut().enumerate() {
             *slot = i as f32 / 255.0;
         }
 
-        Ok(Self {
+        let mut det = Self {
             session,
             side,
             input: vec![0.0f32; 3 * side * side],
             norm_lut,
             parts: Vec::with_capacity(128),
             gate: ThresholdGate::new(cfg.base_conf, cfg.relaxed_conf, cfg.relax_frames),
-        })
+        };
+        // Pre-compile DirectML DX12 shaders/metacommands at startup to eliminate first-frame stalls.
+        let warmup = vec![0u8; 3 * side * side];
+        for _ in 0..2 {
+            let _ = det.detect(&warmup, side);
+        }
+        det.gate = ThresholdGate::new(cfg.base_conf, cfg.relaxed_conf, cfg.relax_frames);
+        Ok(det)
     }
 
     pub fn current_threshold(&self) -> f32 {

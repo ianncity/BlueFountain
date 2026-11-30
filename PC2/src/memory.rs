@@ -8,6 +8,7 @@
 //! - 640x640 circular FOV (`radius = 320 px`) + adaptive X/Y counts-per-pixel
 
 use std::collections::VecDeque;
+use std::time::{Duration, Instant};
 
 use crate::classify::{BodyCandidate, FrameDetections};
 use crate::config::{CurveConfig, DetectionConfig, MemoryConfig};
@@ -225,6 +226,7 @@ pub struct TemporalMemory {
     fine_mask: Vec<u8>,
     has_prev_grid: bool,
     prev_ts_us: u64,
+    last_wall_at: Option<Instant>,
     cpp_x: f32,
     cpp_y: f32,
 }
@@ -255,6 +257,7 @@ impl TemporalMemory {
             fine_mask: vec![1; FINE_SIDE * FINE_SIDE],
             has_prev_grid: false,
             prev_ts_us: 0,
+            last_wall_at: None,
             cpp_x: init_cpp,
             cpp_y: init_cpp,
         }
@@ -286,9 +289,22 @@ impl TemporalMemory {
         is_firing: bool,
         dets: &FrameDetections,
     ) -> Option<AimOutput> {
+        let now_wall = Instant::now();
+        let wall_gap = self
+            .last_wall_at
+            .is_some_and(|t| now_wall.saturating_duration_since(t) > Duration::from_millis(350));
+        let clock_restarted = self.prev_ts_us > 0 && capture_ts_us < self.prev_ts_us;
+        if wall_gap || clock_restarted {
+            self.tracks.clear();
+            self.active_id = None;
+            self.kill_pulse = KillPulseTracker::default();
+            self.has_prev_grid = false;
+        }
+        self.last_wall_at = Some(now_wall);
+
         self.frame_idx += 1;
         let frame_idx = self.frame_idx;
-        let dt_s = if self.prev_ts_us > 0 && capture_ts_us > self.prev_ts_us {
+        let dt_s = if !clock_restarted && self.prev_ts_us > 0 && capture_ts_us > self.prev_ts_us {
             ((capture_ts_us - self.prev_ts_us) as f32 * 1e-6).clamp(0.004, 0.25)
         } else {
             1.0 / 60.0
@@ -1008,8 +1024,30 @@ fn estimate_pyramid_cmc(
         }
     }
 
+    let sub_fx = parabolic_subpixel(
+        eval_sad_grid(prev_f, curr_f, mask_f, FINE_SIDE, best_fx - 1, best_fy),
+        fine_best_sad,
+        eval_sad_grid(prev_f, curr_f, mask_f, FINE_SIDE, best_fx + 1, best_fy),
+    );
+    let sub_fy = parabolic_subpixel(
+        eval_sad_grid(prev_f, curr_f, mask_f, FINE_SIDE, best_fx, best_fy - 1),
+        fine_best_sad,
+        eval_sad_grid(prev_f, curr_f, mask_f, FINE_SIDE, best_fx, best_fy + 1),
+    );
+    let px = (best_fx as f32 + sub_fx) * fine_scale;
+    let py = (best_fy as f32 + sub_fy) * fine_scale;
+
     if best_fx == 0 && best_fy == 0 {
-        return (0.0, 0.0, zero_sad_f < 20_000);
+        // Stationary when zero-shift already matches tightly with negligible asymmetry,
+        // otherwise return sub-pixel shift when real sub-8px camera pan exists.
+        if zero_sad_f < 1500 || (px.abs() < 0.75 && py.abs() < 0.75) {
+            return (0.0, 0.0, zero_sad_f < 20_000);
+        }
+        return (px, py, zero_sad_f < 30_000);
+    }
+
+    if zero_sad_f != u32::MAX && zero_sad_f < 1200 && zero_sad_c < 1200 {
+        return (0.0, 0.0, false);
     }
 
     let confident = (zero_sad_f != u32::MAX && fine_best_sad + 150 < (zero_sad_f * 4) / 5)
@@ -1017,7 +1055,24 @@ fn estimate_pyramid_cmc(
     if !confident {
         return (0.0, 0.0, false);
     }
-    (best_fx as f32 * fine_scale, best_fy as f32 * fine_scale, true)
+
+    (px, py, true)
+}
+
+#[inline]
+fn parabolic_subpixel(left: Option<u32>, center: u32, right: Option<u32>) -> f32 {
+    let (Some(l), Some(r)) = (left, right) else {
+        return 0.0;
+    };
+    let l = l as f32;
+    let c = center as f32;
+    let r = r as f32;
+    let denom = 2.0 * (l + r - 2.0 * c);
+    if denom > 300.0 && l >= c && r >= c {
+        ((l - r) / denom).clamp(-0.5, 0.5)
+    } else {
+        0.0
+    }
 }
 
 fn eval_sad_grid(
@@ -1644,5 +1699,68 @@ mod tests {
             (mem_cpp.counts_per_px().x - init_cpp.x).abs() > 1e-4,
             "non-firing pan with valid sent counts must adapt counts_per_px"
         );
+    }
+
+    #[test]
+    fn subpixel_cmc_interpolates_fractional_pan_and_clock_restart_clears_stale_tracks() {
+        // 1. Sub-pixel CMC resolves a -4 px fractional camera pan between 0 and -8 fine bins.
+        let bg0 = make_shifted_block_rgb(736, 0);
+        let bg4 = make_shifted_block_rgb(736, -4);
+        let mut prev_c = vec![0u8; COARSE_SIDE * COARSE_SIDE];
+        let mut curr_c = vec![0u8; COARSE_SIDE * COARSE_SIDE];
+        let mut mask_c = vec![1u8; COARSE_SIDE * COARSE_SIDE];
+        let mut prev_f = vec![0u8; FINE_SIDE * FINE_SIDE];
+        let mut curr_f = vec![0u8; FINE_SIDE * FINE_SIDE];
+        let mut mask_f = vec![1u8; FINE_SIDE * FINE_SIDE];
+        let empty = FrameDetections::default();
+        downsample_grid(&bg0, 736, COARSE_SIDE, &mut prev_c);
+        downsample_grid(&bg4, 736, COARSE_SIDE, &mut curr_c);
+        build_mask(&mut mask_c, COARSE_SIDE, 736, &empty);
+        downsample_grid(&bg0, 736, FINE_SIDE, &mut prev_f);
+        downsample_grid(&bg4, 736, FINE_SIDE, &mut curr_f);
+        build_mask(&mut mask_f, FINE_SIDE, 736, &empty);
+        let (px, py, conf) =
+            estimate_pyramid_cmc(&prev_c, &curr_c, &mask_c, &prev_f, &curr_f, &mask_f, 736, Point::default());
+        assert!(conf, "expected confident pan on -4px shift");
+        assert!(px <= -1.5 && px >= -6.5, "expected sub-pixel shift near -4px, got ({px}, {py})");
+
+        // 2. Clock restart (capture_ts_us rewinds) clears stale dead-locked tracks cleanly.
+        let mut mem = TemporalMemory::new(
+            736,
+            MemoryConfig::default(),
+            DetectionConfig::default(),
+            CurveConfig::default(),
+        );
+        let out1 = mem
+            .update(
+                &[],
+                736,
+                500_000,
+                2560,
+                1440,
+                (0, 0),
+                false,
+                &FrameDetections {
+                    bodies: vec![body_at(348.0, 340.0, true)],
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let out2 = mem
+            .update(
+                &[],
+                736,
+                10_000,
+                2560,
+                1440,
+                (0, 0),
+                false,
+                &FrameDetections {
+                    bodies: vec![body_at(348.0, 340.0, true)],
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_ne!(out1.track_id, out2.track_id, "clock restart must spawn fresh track state");
     }
 }

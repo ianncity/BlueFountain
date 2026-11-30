@@ -156,11 +156,16 @@ impl<'a> CurveSession<'a> {
     /// Between 30 Hz detection frames, predicts continuous moving-target progression before each segment.
     pub fn step_1ms(&mut self) -> Result<(i32, i32), String> {
         if self.samples.is_empty() {
+            if !self.had_target && self.interp.is_none() {
+                return Ok((0, 0));
+            }
             if let Some(st) = self.interp {
                 let speed = (st.vel_px_s.x * st.vel_px_s.x + st.vel_px_s.y * st.vel_px_s.y).sqrt();
                 let dt_s = st.base_at.elapsed().as_secs_f32();
-                // Feed smooth inter-frame prediction while waiting up to ~55ms for next GPU frame.
-                if speed >= STATIONARY_SPEED_PX_S && dt_s >= 0.008 && dt_s <= 0.055 {
+                if dt_s > 0.055 {
+                    self.interp = None;
+                } else if speed >= STATIONARY_SPEED_PX_S && dt_s >= 0.008 {
+                    // Feed smooth inter-frame prediction while waiting up to ~55ms for next GPU frame.
                     let moved_px_x = st.sent_since_base.x / st.counts_per_px.x.max(0.15);
                     let moved_px_y = st.sent_since_base.y / st.counts_per_px.y.max(0.15);
                     let pred_err = Point::new(
@@ -394,8 +399,17 @@ mod tests {
 
         let final_cursor_px = cursor_counts_x as f32 / cpp;
         let remaining_err = (target_world_x_px - final_cursor_px).abs();
+        let diag = session.ctrl.diagnostics().expect("diag");
+        let rec = session.ctrl.recovery_diagnostics().expect("rec");
         eprintln!(
-            "30Hz smooth pursuit @ 420ms | target={target_world_x_px:.1}px cursor={final_cursor_px:.1}px err={remaining_err:.1}px"
+            "30Hz smooth pursuit @ 420ms | target={target_world_x_px:.1}px cursor={final_cursor_px:.1}px err={remaining_err:.1}px | accepted={} rejected={} stale={} dup={} ooo={} err={} rec_err={}",
+            diag.accepted_observations,
+            diag.rejected_observations,
+            diag.stale_observations,
+            diag.duplicate_observations,
+            diag.out_of_order_observations,
+            diag.segment_generation_errors,
+            rec.recoverable_observation_errors,
         );
         assert!(
             remaining_err < 25.0,
@@ -452,5 +466,53 @@ mod tests {
         assert!((landed_y - err_y).abs() < 15.0);
         // Ensures no single-tick instantaneous teleport snap (>15 counts/ms would look inhuman for 282px flick)
         assert!(max_step < 25, "inhuman single-ms spike: {max_step}");
+    }
+
+    #[test]
+    #[ignore = "loads bundled abcurves.dll"]
+    fn abcurves_dll_idle_before_observe_returns_zero_without_advancing_clock() {
+        let dll = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("abcurves.dll");
+        unsafe { std::env::set_var("ABCURVES_LIBRARY", &dll) };
+
+        let model = CurveSession::load_model(16).unwrap();
+        let mut planner = CurveSession::create_planner(&model, 23).unwrap();
+        let mut session = CurveSession::new(&mut planner, CurveConfig::default()).unwrap();
+
+        for _ in 0..50 {
+            assert_eq!(session.step_1ms().unwrap(), (0, 0));
+        }
+        assert_eq!(session.tick_us, 0, "idle step_1ms before observe must keep ABCurves clock at 0");
+
+        session
+            .observe(
+                Some(ObservationTarget {
+                    error_px: Point::new(120.0, 40.0),
+                    vel_px_s: Point::default(),
+                    counts_per_px: Point::new(1.5, 1.5),
+                    full_width: 2560,
+                }),
+                12_000,
+            )
+            .unwrap();
+        let mut moved = false;
+        for ms in 0..280 {
+            if ms % 33 == 0 && ms > 0 {
+                let _ = session.observe(
+                    Some(ObservationTarget {
+                        error_px: Point::new(120.0, 40.0),
+                        vel_px_s: Point::default(),
+                        counts_per_px: Point::new(1.5, 1.5),
+                        full_width: 2560,
+                    }),
+                    12_000,
+                );
+            }
+            let (dx, dy) = session.step_1ms().unwrap();
+            if dx != 0 || dy != 0 {
+                moved = true;
+                break;
+            }
+        }
+        assert!(moved, "trajectory should engage cleanly once target becomes visible");
     }
 }

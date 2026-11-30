@@ -129,28 +129,57 @@ fn pace_micros(us: u64) {
     }
 }
 
-/// Broadcasts/multicasts `BFD1?` on `port` and waits up to `timeout` for PC2's `BFD1!` reply.
+fn local_lan_ipv4() -> Option<Ipv4Addr> {
+    let s = UdpSocket::bind("0.0.0.0:0").ok()?;
+    if s.connect("192.0.2.1:80").is_ok()
+        && let Ok(SocketAddr::V4(v4)) = s.local_addr()
+    {
+        let ip = *v4.ip();
+        if !ip.is_loopback() && !ip.is_unspecified() {
+            return Some(ip);
+        }
+    }
+    None
+}
+
+/// Broadcasts/multicasts `BFD1?` on `port` across active LAN and loopback interfaces, waiting up
+/// to `timeout` for PC2's `BFD1!` reply (prevents Hyper-V/WSL/VPN virtual adapters swallowing probes).
 pub fn discover_pc2_once(port: u16, timeout: Duration) -> Option<SocketAddr> {
-    let sock = UdpSocket::bind("0.0.0.0:0").ok()?;
-    let _ = sock.set_broadcast(true);
-    let _ = sock.set_read_timeout(Some(timeout));
+    let mut sockets = Vec::with_capacity(2);
 
-    let targets = [
-        SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::BROADCAST, port)),
-        SocketAddr::V4(SocketAddrV4::new(DISCOVER_MULTICAST, port)),
-        SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port)),
-    ];
-    for addr in targets {
-        let _ = sock.send_to(DISCOVER_QUERY, addr);
+    if let Some(lan_ip) = local_lan_ipv4()
+        && let Ok(s) = UdpSocket::bind(SocketAddr::V4(SocketAddrV4::new(lan_ip, 0)))
+    {
+        let _ = s.set_broadcast(true);
+        let _ = s.set_nonblocking(true);
+        let _ = s.send_to(DISCOVER_QUERY, SocketAddrV4::new(Ipv4Addr::BROADCAST, port));
+        let _ = s.send_to(DISCOVER_QUERY, SocketAddrV4::new(DISCOVER_MULTICAST, port));
+        sockets.push(s);
     }
 
+    if let Ok(s) = UdpSocket::bind("0.0.0.0:0") {
+        let _ = s.set_broadcast(true);
+        let _ = s.set_nonblocking(true);
+        let _ = s.send_to(DISCOVER_QUERY, SocketAddrV4::new(Ipv4Addr::BROADCAST, port));
+        let _ = s.send_to(DISCOVER_QUERY, SocketAddrV4::new(DISCOVER_MULTICAST, port));
+        let _ = s.send_to(DISCOVER_QUERY, SocketAddrV4::new(Ipv4Addr::LOCALHOST, port));
+        sockets.push(s);
+    }
+
+    let deadline = Instant::now() + timeout;
     let mut buf = [0u8; 32];
-    let (n, peer) = sock.recv_from(&mut buf).ok()?;
-    if n >= DISCOVER_REPLY.len() && &buf[..DISCOVER_REPLY.len()] == DISCOVER_REPLY {
-        Some(peer)
-    } else {
-        None
+    while Instant::now() < deadline {
+        for s in &sockets {
+            if let Ok((n, peer)) = s.recv_from(&mut buf)
+                && n >= DISCOVER_REPLY.len()
+                && &buf[..DISCOVER_REPLY.len()] == DISCOVER_REPLY
+            {
+                return Some(peer);
+            }
+        }
+        std::thread::sleep(Duration::from_millis(10));
     }
+    None
 }
 
 /// Compresses `rgb` into `scratch` with a 4-byte little-endian raw length prefix.

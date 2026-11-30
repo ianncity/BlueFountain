@@ -241,9 +241,21 @@ fn main() {
         let mut next_tick = Instant::now();
         let mut last_seq = 0u64;
         let mut was_gated = false;
-        let mut health_counter = 0u32;
+        let mut stale_cleared = false;
 
         while RUNNING.load(Ordering::Relaxed) {
+            let gated = ctrl_makcu.is_gate_held();
+            if !gated {
+                if was_gated {
+                    curve.reset();
+                    was_gated = false;
+                    stale_cleared = false;
+                }
+                thread::sleep(Duration::from_millis(4));
+                next_tick = Instant::now() + tick;
+                continue;
+            }
+
             let now = Instant::now();
             if now < next_tick {
                 let rem = next_tick - now;
@@ -259,22 +271,10 @@ fn main() {
                 next_tick = Instant::now() + tick;
             }
 
-            health_counter = health_counter.wrapping_add(1);
-            if health_counter % 2000 == 0 {
-                ctrl_makcu.ensure_stream_active();
-            }
-
-            let gated = ctrl_makcu.is_gate_held();
-            if !gated {
-                if was_gated {
-                    curve.reset();
-                    was_gated = false;
-                }
-                continue;
-            }
             if !was_gated {
                 curve.reset();
                 was_gated = true;
+                stale_cleared = false;
                 if let Ok(guard) = ctrl_shared.lock()
                     && let Some(snap) = *guard
                 {
@@ -283,16 +283,21 @@ fn main() {
             }
 
             let maybe_snap = ctrl_shared.lock().ok().and_then(|g| *g);
-            if let Some(snap) = maybe_snap
-                && snap.frame_seq > last_seq
-            {
-                last_seq = snap.frame_seq;
-                let age_us = snap.captured_at.elapsed().as_micros() as i64;
-                if age_us <= 240_000 {
-                    if let Err(e) = curve.observe(snap.target, age_us) {
-                        eprintln!("ABCurves observe reset ({e})");
-                        curve.reset();
+            if let Some(snap) = maybe_snap {
+                if snap.frame_seq > last_seq {
+                    last_seq = snap.frame_seq;
+                    stale_cleared = false;
+                    let age_us = snap.captured_at.elapsed().as_micros() as i64;
+                    if age_us <= 240_000 {
+                        if let Err(e) = curve.observe(snap.target, age_us) {
+                            eprintln!("ABCurves observe reset ({e})");
+                            curve.reset();
+                        }
                     }
+                } else if !stale_cleared && snap.captured_at.elapsed() > Duration::from_millis(180) {
+                    // Clear active target cleanly if PC1/vision stalls >180ms so aim never coasts blindly.
+                    let _ = curve.observe(None, 0);
+                    stale_cleared = true;
                 }
             }
 
@@ -321,17 +326,22 @@ fn main() {
     let mut ema_grade_ms = 0.0f32;
     let mut ema_infer_ms = 0.0f32;
     let mut gate_was_held = false;
+    let mut last_gate_epoch = makcu.gate_epoch();
 
     while RUNNING.load(Ordering::Relaxed) {
         let Some(meta) = mailbox.take_swap(&mut rgb, Duration::from_millis(50)) else {
             continue;
         };
+        // Snapshot HID counts right on frame pickup (before DirectML latency) for accurate CMC seeding.
+        let sent = makcu.take_sent_counts();
 
         let gated = makcu.is_gate_held();
-        if !gated && gate_was_held {
+        let cur_epoch = makcu.gate_epoch();
+        if (!gated && gate_was_held) || cur_epoch.wrapping_sub(last_gate_epoch) >= 2 {
             memory.reset_on_gate_release();
         }
         gate_was_held = gated;
+        last_gate_epoch = cur_epoch;
 
         let t0 = Instant::now();
         grade::apply(&mut rgb, side, &cfg.conditioning, &mut grade_ws);
@@ -357,7 +367,6 @@ fn main() {
             ema_infer_ms * 0.85 + i_ms * 0.15
         };
 
-        let sent = makcu.take_sent_counts();
         let ts_us = if meta.sender_ts_us > 0 {
             meta.sender_ts_us
         } else {

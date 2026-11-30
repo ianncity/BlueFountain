@@ -105,6 +105,11 @@ impl FrameSlot {
         self.parity_present[..blocks].fill(0);
     }
 
+    #[inline]
+    fn max_chunks(&self) -> usize {
+        (self.payload.len() / CHUNK_DATA_BYTES).min(MAX_CHUNKS)
+    }
+
     /// Attempts XOR single-packet recovery for block `block_idx` when exactly one data chunk
     /// is missing and parity is present. Returns `true` if a missing data chunk was recovered.
     fn try_recover_block(&mut self, block_idx: usize) -> bool {
@@ -128,6 +133,11 @@ impl FrameSlot {
 
         let parity_off = block_idx * CHUNK_DATA_BYTES;
         let dst_off = miss * CHUNK_DATA_BYTES;
+        if dst_off + CHUNK_DATA_BYTES > self.payload.len()
+            || parity_off + CHUNK_DATA_BYTES > self.parity_buf.len()
+        {
+            return false;
+        }
         self.payload[dst_off..dst_off + CHUNK_DATA_BYTES]
             .copy_from_slice(&self.parity_buf[parity_off..parity_off + CHUNK_DATA_BYTES]);
 
@@ -136,6 +146,9 @@ impl FrameSlot {
                 continue;
             }
             let src_off = c * CHUNK_DATA_BYTES;
+            if src_off + CHUNK_DATA_BYTES > self.payload.len() {
+                return false;
+            }
             for j in 0..CHUNK_DATA_BYTES {
                 self.payload[dst_off + j] ^= self.payload[src_off + j];
             }
@@ -153,6 +166,8 @@ pub struct UdpFrameReceiver {
     slots: Vec<FrameSlot>,
     pkt_buf: Vec<u8>,
     best_completed_seq: u64,
+    last_completed_at: Option<Instant>,
+    restart_low_seq_streak: u32,
     touch_counter: u64,
 }
 
@@ -171,6 +186,8 @@ impl UdpFrameReceiver {
             slots,
             pkt_buf: vec![0u8; MAX_DATAGRAM_BYTES + 64],
             best_completed_seq: 0,
+            last_completed_at: None,
+            restart_low_seq_streak: 0,
             touch_counter: 0,
         })
     }
@@ -232,14 +249,44 @@ impl UdpFrameReceiver {
     /// decoding into `rgb_out` when complete.
     pub fn ingest_packet(&mut self, len: usize, rgb_out: &mut [u8]) -> Option<ReceivedMeta> {
         let hdr = parse_header(&self.pkt_buf[..len])?;
-        let blocks = (hdr.total_chunks as usize).div_ceil(FEC_GROUP_SIZE);
+        let max_slot_chunks = self.slots.first().map_or(0, FrameSlot::max_chunks);
+        let total_chunks = hdr.total_chunks as usize;
+        let total_len = hdr.total_payload_len as usize;
+        let blocks = total_chunks.div_ceil(FEC_GROUP_SIZE);
         if hdr.side != self.expected_side
-            || hdr.total_chunks == 0
-            || hdr.total_chunks as usize > MAX_CHUNKS
-            || hdr.seq <= self.best_completed_seq
-            || hdr.total_payload_len == 0
+            || total_chunks == 0
+            || total_chunks > max_slot_chunks
+            || blocks > MAX_FEC_BLOCKS
+            || total_len == 0
+            || total_len > total_chunks * CHUNK_DATA_BYTES
         {
             return None;
+        }
+
+        let now = Instant::now();
+        if hdr.seq <= self.best_completed_seq {
+            let idle_reset = self
+                .last_completed_at
+                .is_some_and(|t| now.saturating_duration_since(t) >= Duration::from_millis(1000));
+            let small_seq_restart = if hdr.seq > 0 && hdr.seq <= 64 && self.best_completed_seq > 128 {
+                self.restart_low_seq_streak = self.restart_low_seq_streak.saturating_add(1);
+                self.restart_low_seq_streak >= 3
+            } else {
+                false
+            };
+            if idle_reset || small_seq_restart {
+                self.best_completed_seq = 0;
+                self.last_completed_at = None;
+                self.restart_low_seq_streak = 0;
+                for s in &mut self.slots {
+                    s.seq = 0;
+                    s.received_data_chunks = 0;
+                }
+            } else {
+                return None;
+            }
+        } else {
+            self.restart_low_seq_streak = 0;
         }
 
         let is_parity = (hdr.flags & FLAG_FEC_PARITY) != 0;
@@ -247,9 +294,16 @@ impl UdpFrameReceiver {
 
         self.touch_counter = self.touch_counter.wrapping_add(1);
         let touch = self.touch_counter;
-        let now = Instant::now();
 
         let slot_idx = if let Some(i) = self.slots.iter().position(|s| s.seq == hdr.seq) {
+            let existing = &self.slots[i];
+            if existing.total_chunks != hdr.total_chunks
+                || existing.total_payload_len != total_len
+                || existing.side != hdr.side
+                || existing.flags != (hdr.flags & !FLAG_FEC_PARITY)
+            {
+                return None;
+            }
             i
         } else {
             let best_evict = (0..self.slots.len())
@@ -285,7 +339,7 @@ impl UdpFrameReceiver {
             }
             let offset = hdr.chunk_idx as usize * CHUNK_DATA_BYTES;
             let end = offset + data.len();
-            if end > slot.payload.len() {
+            if end > slot.total_payload_len || offset + CHUNK_DATA_BYTES > slot.payload.len() {
                 return None;
             }
             if slot.present[hdr.chunk_idx as usize] == 0 {
@@ -317,6 +371,7 @@ impl UdpFrameReceiver {
 
         let meta = if ok {
             self.best_completed_seq = slot.seq;
+            self.last_completed_at = Some(now);
             Some(ReceivedMeta {
                 seq: slot.seq,
                 sender_ts_us: slot.timestamp_us,
@@ -508,5 +563,45 @@ mod tests {
         let (n, peer) = client.recv_from(&mut reply).unwrap();
         assert_eq!(&reply[..n], DISCOVER_REPLY);
         assert_eq!(peer.port(), listen.port());
+    }
+
+    #[test]
+    fn corrupt_oversized_chunks_never_panic_and_stream_restart_recovers() {
+        let side = 64u32;
+        let raw_len = (side * side * 3) as usize;
+        let mut rx = UdpFrameReceiver::bind("127.0.0.1:0", side).unwrap();
+        let mut out = vec![0u8; raw_len];
+
+        // 1. Corrupt oversized total_chunks header must be safely rejected with zero panic.
+        let bad = build_pkt(1, side as u16, 100, 100, 4096, FLAG_LZ4 | FLAG_FEC_PARITY, &[0u8; CHUNK_DATA_BYTES]);
+        rx.pkt_buf[..bad.len()].copy_from_slice(&bad);
+        assert!(rx.ingest_packet(bad.len(), &mut out).is_none());
+
+        // 2. Simulate high seq frame completed, then PC1 restarts at seq=1..4 -> must re-lock cleanly.
+        let src = sample_rgb(raw_len);
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&(raw_len as u32).to_le_bytes());
+        payload.extend_from_slice(&lz4_flex::block::compress(&src));
+        let chunks: Vec<&[u8]> = payload.chunks(CHUNK_DATA_BYTES).collect();
+        let total = chunks.len() as u16;
+
+        for (i, c) in chunks.iter().enumerate() {
+            let p = build_pkt(5000, side as u16, payload.len() as u32, i as u16, total, FLAG_LZ4, c);
+            rx.pkt_buf[..p.len()].copy_from_slice(&p);
+            let _ = rx.ingest_packet(p.len(), &mut out);
+        }
+        assert_eq!(rx.best_completed_seq, 5000);
+
+        let mut recovered_after_restart = None;
+        for new_seq in 1..=5u64 {
+            for (i, c) in chunks.iter().enumerate() {
+                let p = build_pkt(new_seq, side as u16, payload.len() as u32, i as u16, total, FLAG_LZ4, c);
+                rx.pkt_buf[..p.len()].copy_from_slice(&p);
+                if let Some(m) = rx.ingest_packet(p.len(), &mut out) {
+                    recovered_after_restart = Some(m.seq);
+                }
+            }
+        }
+        assert!(recovered_after_restart.is_some(), "restarted PC1 stream must recover cleanly");
     }
 }
