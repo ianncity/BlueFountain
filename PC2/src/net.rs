@@ -6,6 +6,10 @@ use std::os::windows::io::AsRawSocket;
 use std::time::{Duration, Instant};
 
 use windows::Win32::Networking::WinSock::{SOCKET, SOL_SOCKET, SO_RCVBUF, setsockopt};
+use zune_core::bytestream::ZCursor;
+use zune_core::colorspace::ColorSpace;
+use zune_core::options::DecoderOptions;
+use zune_jpeg::JpegDecoder;
 
 pub const MAGIC: [u8; 4] = *b"BF02";
 pub const DISCOVER_QUERY: &[u8] = b"BFD1?";
@@ -19,6 +23,7 @@ pub const FEC_GROUP_SIZE: usize = 16;
 
 pub const FLAG_LZ4: u16 = 1 << 0;
 pub const FLAG_FEC_PARITY: u16 = 1 << 1;
+pub const FLAG_JPEG: u16 = 1 << 2;
 
 const SLOTS: usize = 4;
 const MAX_CHUNKS: usize = 4096;
@@ -360,7 +365,9 @@ impl UdpFrameReceiver {
         }
 
         let encoded = &slot.payload[..slot.total_payload_len];
-        let ok = if (slot.flags & FLAG_LZ4) != 0 {
+        let ok = if (slot.flags & FLAG_JPEG) != 0 {
+            decode_jpeg_into(encoded, slot.side, rgb_out)
+        } else if (slot.flags & FLAG_LZ4) != 0 {
             decode_lz4_into(encoded, rgb_out)
         } else if encoded.len() == rgb_out.len() {
             rgb_out.copy_from_slice(encoded);
@@ -404,6 +411,24 @@ fn parse_header(pkt: &[u8]) -> Option<ChunkHeader> {
         flags: u16::from_le_bytes(pkt[30..32].try_into().ok()?),
         total_payload_len: u32::from_le_bytes(pkt[32..36].try_into().ok()?),
     })
+}
+
+fn decode_jpeg_into(src: &[u8], expected_side: u16, dst: &mut [u8]) -> bool {
+    let options = DecoderOptions::default().jpeg_set_out_colorspace(ColorSpace::RGB);
+    let mut decoder = JpegDecoder::new_with_options(ZCursor::new(src), options);
+    if decoder.decode_headers().is_err() {
+        return false;
+    }
+    let Some(info) = decoder.info() else {
+        return false;
+    };
+    if info.width != expected_side || info.height != expected_side {
+        return false;
+    }
+    if decoder.output_buffer_size() != Some(dst.len()) {
+        return false;
+    }
+    decoder.decode_into(dst).is_ok()
 }
 
 fn decode_lz4_into(src: &[u8], dst: &mut [u8]) -> bool {
@@ -603,5 +628,139 @@ mod tests {
             }
         }
         assert!(recovered_after_restart.is_some(), "restarted PC1 stream must recover cleanly");
+    }
+
+    fn make_textured_scene_rgb(side: usize, shift_x: i32) -> Vec<u8> {
+        let mut buf = vec![0u8; side * side * 3];
+        for y in 0..side {
+            let fy = y as f32;
+            for x in 0..side {
+                let sx = (x as i32 - shift_x).rem_euclid(side as i32) as f32;
+                let i = (y * side + x) * 3;
+                buf[i] = (128.0 + 55.0 * (sx * 0.051 + fy * 0.029).sin()) as u8;
+                buf[i + 1] = (128.0 + 50.0 * (sx * 0.023 - fy * 0.047).cos()) as u8;
+                buf[i + 2] = (128.0 + 40.0 * (sx * 0.037 + fy * 0.019).cos()) as u8;
+            }
+        }
+        // Crisp crimson edge feature to test 4:4:4 chroma preservation across JPEG + grade pipeline.
+        let bx = (340 + shift_x).clamp(20, side as i32 - 80) as usize;
+        for y in 310..370 {
+            for x in bx..bx + 40 {
+                let i = (y * side + x) * 3;
+                buf[i] = 225;
+                buf[i + 1] = 35;
+                buf[i + 2] = 45;
+            }
+        }
+        buf
+    }
+
+    #[test]
+    fn jpeg_444_fec_recovers_decodes_and_survives_full_postprocessing() {
+        use jpeg_encoder::{ColorType, Encoder, SamplingFactor};
+
+        let side = 736usize;
+        let encode_j444 = |src: &[u8]| -> Vec<u8> {
+            let mut jpg = Vec::new();
+            let mut enc = Encoder::new(&mut jpg, 90);
+            enc.set_sampling_factor(SamplingFactor::R_4_4_4);
+            enc.encode(src, side as u16, side as u16, ColorType::Rgb)
+                .unwrap();
+            jpg
+        };
+
+        let src0 = make_textured_scene_rgb(side, 0);
+        let src1 = make_textured_scene_rgb(side, -32);
+        let jpg0 = encode_j444(&src0);
+        let jpg1 = encode_j444(&src1);
+
+        let mut rx = UdpFrameReceiver::bind("127.0.0.1:0", side as u32).unwrap();
+        let mut decoded0 = vec![0u8; side * side * 3];
+        let mut decoded1 = vec![0u8; side * side * 3];
+
+        // Benchmark decode speed across 10 passes of 736x736 JPEG 4:4:4.
+        let t0 = Instant::now();
+        for _ in 0..10 {
+            assert!(decode_jpeg_into(&jpg0, side as u16, &mut decoded0));
+        }
+        let decode_avg_ms = t0.elapsed().as_secs_f64() * 1000.0 / 10.0;
+        eprintln!(
+            "PC2 zune-jpeg 4:4:4 Q90 736x736 ({} bytes) decode avg: {decode_avg_ms:.2} ms",
+            jpg0.len()
+        );
+
+        // Stream frame 1 with a dropped chunk inside block 0 -> XOR FEC must recover & decode cleanly.
+        let chunks: Vec<&[u8]> = jpg1.chunks(CHUNK_DATA_BYTES).collect();
+        let total = chunks.len() as u16;
+        let mut meta = None;
+        for (bi, grp) in chunks.chunks(FEC_GROUP_SIZE).enumerate() {
+            let mut parity = vec![0u8; CHUNK_DATA_BYTES];
+            for c in grp {
+                for (p, &b) in parity.iter_mut().zip(c.iter()) {
+                    *p ^= b;
+                }
+            }
+            for (ci, c) in grp.iter().enumerate() {
+                let global_idx = bi * FEC_GROUP_SIZE + ci;
+                if global_idx == 2 {
+                    continue; // drop packet 2 intentionally
+                }
+                let pkt = build_pkt(2, side as u16, jpg1.len() as u32, global_idx as u16, total, FLAG_JPEG, c);
+                rx.pkt_buf[..pkt.len()].copy_from_slice(&pkt);
+                meta = rx.ingest_packet(pkt.len(), &mut decoded1).or(meta);
+            }
+            let p_pkt = build_pkt(
+                2,
+                side as u16,
+                jpg1.len() as u32,
+                total + bi as u16,
+                total,
+                FLAG_JPEG | FLAG_FEC_PARITY,
+                &parity,
+            );
+            rx.pkt_buf[..p_pkt.len()].copy_from_slice(&p_pkt);
+            meta = rx.ingest_packet(p_pkt.len(), &mut decoded1).or(meta);
+        }
+        assert_eq!(meta.expect("JPEG FEC frame must complete").seq, 2);
+
+        // Verify full chroma preservation + PC2 post-processing (grade + TemporalMemory CMC).
+        let center_px = ((340 * side + (340 - 32 + 20)) * 3) as usize;
+        assert!(
+            decoded1[center_px] > 190 && decoded1[center_px + 1] < 80,
+            "4:4:4 JPEG must keep crisp red chroma edge, got {:?}",
+            &decoded1[center_px..center_px + 3]
+        );
+
+        let mut ws = crate::grade::GradeWorkspace::new(side);
+        let cond = crate::config::ConditioningConfig::default();
+        crate::grade::apply(&mut decoded0, side, &cond, &mut ws);
+        crate::grade::apply(&mut decoded1, side, &cond, &mut ws);
+
+        let mut mem = crate::memory::TemporalMemory::new(
+            side as u32,
+            crate::config::MemoryConfig::default(),
+            crate::config::DetectionConfig::default(),
+            crate::config::CurveConfig::default(),
+        );
+        let d0 = crate::classify::FrameDetections::default();
+        assert!(mem.update(&decoded0, side, 16_000, 2560, 1440, (0, 0), false, &d0).is_none());
+        let d1 = crate::classify::FrameDetections {
+            bodies: vec![crate::classify::BodyCandidate {
+                bounds: crate::types::Rect {
+                    x: 310.0,
+                    y: 310.0,
+                    w: 40.0,
+                    h: 90.0,
+                },
+                head: None,
+                torso: None,
+                legs_count: 0,
+                legs: [crate::types::Rect::default(); 2],
+                score: 0.9,
+            }],
+            ..Default::default()
+        };
+        let out = mem.update(&decoded1, side, 32_000, 2560, 1440, (0, 0), false, &d1);
+        assert!(out.is_some(), "graded decoded JPEG frame must track cleanly through TemporalMemory");
     }
 }

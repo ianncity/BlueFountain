@@ -11,5 +11,8 @@ side = 736
 # Maximum refresh rate in Hz:
 target_fps = 30
 
+# Output quality (50-100):
+quality = 90
+
 # Zero-based monitor index (0 = primary monitor):
 display = 0

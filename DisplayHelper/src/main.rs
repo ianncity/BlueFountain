@@ -154,7 +154,7 @@ fn main() {
             full_height,
             side: cfg.side as u16,
         };
-        if let Err(e) = sender.send_frame(meta, &rgb_buf) {
+        if let Err(e) = sender.send_frame(meta, &rgb_buf, cfg.quality) {
             eprintln!("Network send error: {e}");
         } else {
             last_send = Instant::now();

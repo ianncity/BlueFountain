@@ -4,7 +4,7 @@ Internal notes for agents working in this repo. Runtime-facing wording is delibe
 
 ## System
 
-- **`DisplayHelper/`** — PC1 (game PC) sender. DXGI Desktop Duplication, center `736×736` crop, LZ4 + XOR FEC over UDP (`BF02`), auto-discovers PC2 (`BFD1?` / `BFD1!`).
+- **`DisplayHelper/`** — PC1 (game PC) sender. DXGI Desktop Duplication, center `736×736` crop, JPEG `4:4:4` (`quality = 90`) + XOR FEC over UDP (`BF02`), auto-discovers PC2 (`BFD1?` / `BFD1!`).
 - **`PC2/`** — inference and control host. Reassembles frames, runs the YOLO26 detector, 10-frame tracklet memory, ABCurves motion planning, and MAKCU HID output.
 - **`release/DisplayHelper/`** — shipped PC1 bundle.
 - **`release/PC2/`** — shipped PC2 bundle.

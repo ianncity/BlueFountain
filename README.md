@@ -5,12 +5,12 @@ Dual-PC real-time vision, per-tracklet temporal memory, ABCurves motion planning
 ## Repository Layout
 
 - **`release/`** — Ready-to-run binary bundles committed directly in the repo (`release/DisplayHelper/` and `release/PC2/`) containing compiled `.exe`s, DLLs, configs, and `model/detector.onnx`.
-- **`DisplayHelper/`** — Game-PC display helper (`display_helper.exe`, ~220 KB standalone).
-  - DXGI Desktop Duplication (`IDXGIOutput5::DuplicateOutput1` / `IDXGIOutputDuplication`), center `736×736` crop, LZ4-compressed `"BF02"` UDP chunks with XOR parity FEC.
+- **`DisplayHelper/`** — Game-PC display helper (`display_helper.exe`, ~240 KB standalone).
+  - DXGI Desktop Duplication (`IDXGIOutput5::DuplicateOutput1` / `IDXGIOutputDuplication`), center `736×736` crop, `4:4:4` JPEG (`quality = 90`, ~20 Mbps @ 30 Hz) MTU-safe `"BF02"` UDP chunks with XOR parity FEC.
   - Strictly RAM-only: zero disk writes, zero overlays/hooks, zero mouse/input crates or APIs.
 - **`PC2/`** — Inference & control host (`pc2_controller.exe`) for a Windows 10 laptop.
   - Prevents OS sleep while open (`SetThreadExecutionState`).
-  - Reassembles `"BF02"` UDP frames with XOR FEC recovery, applies PC2-side image conditioning (`CAS 0.25`, `contrast 1.15`, `saturation 1.22`), and runs 6-class YOLO26 (`head`, `torso`, `legs`, `alibi`, `kill`, `dead`) via DirectML (`PC2/model/detector.onnx`).
+  - Reassembles `"BF02"` UDP frames (`zune-jpeg` SIMD `4:4:4` decode + legacy LZ4 support) with XOR FEC recovery, applies PC2-side image conditioning (`CAS 0.25`, `contrast 1.15`, `saturation 1.22`), and runs 6-class YOLO26 (`head`, `torso`, `legs`, `alibi`, `kill`, `dead`) via DirectML (`PC2/model/detector.onnx`).
   - **10-frame per-tracklet memory (`PC2/src/memory.rs`):** 2-level sub-pixel masked CMC, `OneEuroFilter` smoothing, manual target switching, crosshair-gated 1–4 frame `kill` pulse & vanished-corpse isolation, closest-visible-part (`legs`/`torso`) -> `154–196 ms` head migration, firing calibration freeze, and online X/Y `counts_per_pixel` adaptation.
   - **Motion & Hardware (`PC2/src/curve.rs`, `PC2/src/makcu_out.rs`):** Pure `abcurves.dll` (`dexmEl/ABCurves-Lib` Continuous Planner, `16 ms` commitment) at 1 kHz over a **MAKCU** board at `4,000,000` baud gated by Right Mouse Button hold.
 

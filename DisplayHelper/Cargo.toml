@@ -5,6 +5,9 @@ edition = "2024"
 description = "Display Helper"
 
 [dependencies]
+jpeg-encoder = "0.6"
+
+[dev-dependencies]
 lz4_flex = { version = "0.11", default-features = false, features = ["safe-encode"] }
 
 [dependencies.windows]

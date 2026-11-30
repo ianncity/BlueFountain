@@ -14,6 +14,8 @@ pub struct Config {
     pub side: u32,
     /// Target refresh rate in frames per second.
     pub target_fps: u32,
+    /// JPEG 4:4:4 quality level (`50..=100`).
+    pub quality: u8,
     /// Zero-based monitor index (0 = primary monitor).
     pub display: u32,
 }
@@ -25,6 +27,7 @@ impl Default for Config {
             port: 29736,
             side: 736,
             target_fps: 30,
+            quality: 90,
             display: 0,
         }
     }
@@ -43,6 +46,7 @@ impl Config {
         cfg.apply_args(std::env::args().skip(1));
         cfg.side = cfg.side.clamp(64, 2048);
         cfg.target_fps = cfg.target_fps.clamp(1, 240);
+        cfg.quality = cfg.quality.clamp(50, 100);
         cfg
     }
 
@@ -69,6 +73,11 @@ impl Config {
                 "target_fps" => {
                     if let Ok(n) = val.parse::<u32>() {
                         self.target_fps = n;
+                    }
+                }
+                "quality" => {
+                    if let Ok(n) = val.parse::<u8>() {
+                        self.quality = n;
                     }
                 }
                 "display" => {
@@ -98,6 +107,11 @@ impl Config {
                 "--fps" => {
                     if let Some(v) = iter.next().and_then(|s| s.parse().ok()) {
                         self.target_fps = v;
+                    }
+                }
+                "--quality" => {
+                    if let Some(v) = iter.next().and_then(|s| s.parse().ok()) {
+                        self.quality = v;
                     }
                 }
                 "--side" => {
@@ -143,15 +157,25 @@ mod tests {
             port = 29736
             side = 736
             target_fps = 45
+            quality = 88
             display = 1
             "#,
         );
         assert_eq!(cfg.peer_addr, "10.0.0.2:30000");
         assert_eq!(cfg.target_fps, 45);
+        assert_eq!(cfg.quality, 88);
         assert_eq!(cfg.display, 1);
 
-        cfg.apply_args(["--peer".into(), "10.0.0.5:29736".into(), "--fps".into(), "90".into()]);
+        cfg.apply_args([
+            "--peer".into(),
+            "10.0.0.5:29736".into(),
+            "--fps".into(),
+            "90".into(),
+            "--quality".into(),
+            "92".into(),
+        ]);
         assert_eq!(cfg.peer_addr, "10.0.0.5:29736");
         assert_eq!(cfg.target_fps, 90);
+        assert_eq!(cfg.quality, 92);
     }
 }

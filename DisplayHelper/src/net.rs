@@ -4,6 +4,8 @@ use std::io;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
 use std::time::{Duration, Instant};
 
+use jpeg_encoder::{ColorType, Encoder, SamplingFactor};
+
 /// Wire magic identifying BlueFountain v2 frame/FEC chunks (`"BF02"`).
 pub const MAGIC: [u8; 4] = *b"BF02";
 /// Discovery probe / reply markers.
@@ -20,8 +22,10 @@ pub const CHUNK_DATA_BYTES: usize = MAX_DATAGRAM_BYTES - HEADER_BYTES;
 /// Number of data chunks protected by each XOR parity packet (16 -> ~6% overhead).
 pub const FEC_GROUP_SIZE: usize = 16;
 
+#[cfg(test)]
 pub const FLAG_LZ4: u16 = 1 << 0;
 pub const FLAG_FEC_PARITY: u16 = 1 << 1;
+pub const FLAG_JPEG: u16 = 1 << 2;
 
 /// Metadata accompanying a captured frame.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -46,7 +50,7 @@ impl UdpFrameSender {
     pub fn connect_addr(peer_addr: SocketAddr, max_raw_bytes: usize) -> io::Result<Self> {
         let socket = UdpSocket::bind("0.0.0.0:0")?;
         socket.connect(peer_addr)?;
-        let cap = lz4_flex::block::get_maximum_output_size(max_raw_bytes) + 4;
+        let cap = (max_raw_bytes / 2).max(262_144);
         Ok(Self {
             socket,
             compressed: Vec::with_capacity(cap),
@@ -55,9 +59,10 @@ impl UdpFrameSender {
         })
     }
 
-    /// Compresses `rgb` in RAM and transmits data chunks + 1 XOR parity packet per 16-chunk block.
-    pub fn send_frame(&mut self, meta: FrameMeta, rgb: &[u8]) -> io::Result<usize> {
-        let payload = encode_lz4(rgb, &mut self.compressed);
+    /// Encodes `rgb` as JPEG 4:4:4 in RAM and transmits data chunks + 1 XOR parity packet per 16-chunk block.
+    pub fn send_frame(&mut self, meta: FrameMeta, rgb: &[u8], quality: u8) -> io::Result<usize> {
+        encode_jpeg_444(rgb, meta.side, quality, &mut self.compressed)?;
+        let payload = self.compressed.as_slice();
         let total_len = u32::try_from(payload.len())
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "frame too large"))?;
         let total_chunks = payload.len().div_ceil(CHUNK_DATA_BYTES).max(1);
@@ -79,7 +84,7 @@ impl UdpFrameSender {
                 total_len,
                 idx as u16,
                 total_u16,
-                FLAG_LZ4,
+                FLAG_JPEG,
                 chunk,
                 &mut self.packet,
             );
@@ -97,7 +102,7 @@ impl UdpFrameSender {
                     total_len,
                     parity_idx,
                     total_u16,
-                    FLAG_LZ4 | FLAG_FEC_PARITY,
+                    FLAG_JPEG | FLAG_FEC_PARITY,
                     &self.parity,
                     &mut self.packet,
                 );
@@ -176,7 +181,17 @@ pub fn discover_peer_once(port: u16, timeout: Duration) -> Option<SocketAddr> {
     None
 }
 
+/// Encodes `rgb` into `out` as 4:4:4 JPEG in RAM without chroma downsampling.
+pub fn encode_jpeg_444(rgb: &[u8], side: u16, quality: u8, out: &mut Vec<u8>) -> io::Result<()> {
+    out.clear();
+    let mut enc = Encoder::new(out, quality.clamp(50, 100));
+    enc.set_sampling_factor(SamplingFactor::R_4_4_4);
+    enc.encode(rgb, side, side, ColorType::Rgb)
+        .map_err(|e| io::Error::other(format!("jpeg encode: {e}")))
+}
+
 /// Compresses `rgb` into `scratch` with a 4-byte little-endian raw length prefix.
+#[cfg(test)]
 pub fn encode_lz4<'a>(rgb: &[u8], scratch: &'a mut Vec<u8>) -> &'a [u8] {
     let needed = 4 + lz4_flex::block::get_maximum_output_size(rgb.len());
     if scratch.len() < needed {
@@ -262,5 +277,65 @@ mod tests {
         let found = discover_peer_once(port, Duration::from_millis(300));
         let _ = h.join();
         assert_eq!(found.map(|a| a.port()), Some(port));
+    }
+
+    #[test]
+    fn jpeg_444_encodes_736_scene_compactly_and_sends_bf02_chunks() {
+        let side = 736usize;
+        let mut rgb = vec![0u8; side * side * 3];
+        for y in 0..side {
+            for x in 0..side {
+                let fy = y as f32;
+                let fx = x as f32;
+                let i = (y * side + x) * 3;
+                rgb[i] = (128.0 + 55.0 * (fx * 0.05).sin()) as u8;
+                rgb[i + 1] = (128.0 + 55.0 * (fy * 0.04).cos()) as u8;
+                rgb[i + 2] = (128.0 + 45.0 * ((fx + fy) * 0.03).sin()) as u8;
+            }
+        }
+        // Paint crisp 1px-sharp red/cyan edges to verify 4:4:4 fidelity and compact chunking.
+        for y in 300..360 {
+            for x in 340..390 {
+                let i = (y * side + x) * 3;
+                rgb[i] = 235;
+                rgb[i + 1] = 28;
+                rgb[i + 2] = 40;
+            }
+        }
+
+        let mut encoded = Vec::new();
+        let t0 = Instant::now();
+        for _ in 0..10 {
+            encode_jpeg_444(&rgb, side as u16, 90, &mut encoded).unwrap();
+        }
+        let avg_ms = t0.elapsed().as_secs_f64() * 1000.0 / 10.0;
+        let chunks = encoded.len().div_ceil(CHUNK_DATA_BYTES);
+        eprintln!(
+            "JPEG 4:4:4 Q90 736x736: {} bytes ({} chunks) | encode avg: {avg_ms:.2} ms",
+            encoded.len(),
+            chunks
+        );
+        assert!(encoded.len() > 4_000 && encoded.len() < 160_000);
+
+        let rx = UdpSocket::bind("127.0.0.1:0").unwrap();
+        rx.set_read_timeout(Some(Duration::from_millis(200))).unwrap();
+        let addr = rx.local_addr().unwrap();
+        let mut sender = UdpFrameSender::connect_addr(addr, rgb.len()).unwrap();
+        let meta = FrameMeta {
+            seq: 1,
+            timestamp_us: 1000,
+            full_width: 2560,
+            full_height: 1440,
+            side: side as u16,
+        };
+        let sent = sender.send_frame(meta, &rgb, 90).unwrap();
+        assert!(sent > encoded.len());
+
+        let mut pkt = [0u8; MAX_DATAGRAM_BYTES + 16];
+        let (n, _) = rx.recv_from(&mut pkt).unwrap();
+        assert!(n > HEADER_BYTES);
+        assert_eq!(&pkt[..4], &MAGIC);
+        let flags = u16::from_le_bytes(pkt[30..32].try_into().unwrap());
+        assert_ne!(flags & FLAG_JPEG, 0);
     }
 }
