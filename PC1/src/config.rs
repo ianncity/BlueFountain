@@ -1,0 +1,141 @@
+//! Minimal configuration loader for `pc1_sender` (no external parser crates).
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+/// Runtime settings for the discrete PC1 capture sender.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Config {
+    /// Destination UDP address on PC2 (`ip:port`).
+    pub pc2_addr: String,
+    /// Square center-crop side length in pixels.
+    pub side: u32,
+    /// Target capture/send rate in frames per second.
+    pub target_fps: u32,
+    /// Zero-based DXGI output index (0 = primary monitor).
+    pub display: u32,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            pc2_addr: "192.168.1.100:29736".to_owned(),
+            side: 736,
+            target_fps: 60,
+            display: 0,
+        }
+    }
+}
+
+impl Config {
+    /// Loads `pc1.toml` next to the executable or in CWD, then applies CLI overrides.
+    pub fn load() -> Self {
+        let mut cfg = Self::default();
+        for path in candidate_paths() {
+            if let Ok(text) = fs::read_to_string(&path) {
+                cfg.apply_text(&text);
+                break;
+            }
+        }
+        cfg.apply_args(std::env::args().skip(1));
+        cfg.side = cfg.side.clamp(64, 2048);
+        cfg.target_fps = cfg.target_fps.clamp(1, 240);
+        cfg
+    }
+
+    fn apply_text(&mut self, text: &str) {
+        for raw_line in text.lines() {
+            let line = raw_line.split('#').next().unwrap_or("").trim();
+            let Some((k, v)) = line.split_once('=') else {
+                continue;
+            };
+            let key = k.trim();
+            let val = v.trim().trim_matches('"');
+            match key {
+                "pc2_addr" if !val.is_empty() => self.pc2_addr = val.to_owned(),
+                "side" => {
+                    if let Ok(n) = val.parse::<u32>() {
+                        self.side = n;
+                    }
+                }
+                "target_fps" => {
+                    if let Ok(n) = val.parse::<u32>() {
+                        self.target_fps = n;
+                    }
+                }
+                "display" => {
+                    if let Ok(n) = val.parse::<u32>() {
+                        self.display = n;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn apply_args<I: IntoIterator<Item = String>>(&mut self, args: I) {
+        let mut iter = args.into_iter();
+        while let Some(arg) = iter.next() {
+            match arg.as_str() {
+                "--pc2" => {
+                    if let Some(v) = iter.next() {
+                        self.pc2_addr = v;
+                    }
+                }
+                "--fps" => {
+                    if let Some(v) = iter.next().and_then(|s| s.parse().ok()) {
+                        self.target_fps = v;
+                    }
+                }
+                "--side" => {
+                    if let Some(v) = iter.next().and_then(|s| s.parse().ok()) {
+                        self.side = v;
+                    }
+                }
+                "--display" => {
+                    if let Some(v) = iter.next().and_then(|s| s.parse().ok()) {
+                        self.display = v;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+fn candidate_paths() -> Vec<PathBuf> {
+    let mut out = Vec::with_capacity(2);
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        out.push(dir.join("pc1.toml"));
+    }
+    out.push(Path::new("pc1.toml").to_path_buf());
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Config;
+
+    #[test]
+    fn parses_config_text_and_cli_overrides() {
+        let mut cfg = Config::default();
+        cfg.apply_text(
+            r#"
+            # comment
+            pc2_addr = "10.0.0.2:30000"
+            side = 736
+            target_fps = 45
+            display = 1
+            "#,
+        );
+        assert_eq!(cfg.pc2_addr, "10.0.0.2:30000");
+        assert_eq!(cfg.target_fps, 45);
+        assert_eq!(cfg.display, 1);
+
+        cfg.apply_args(["--pc2".into(), "10.0.0.5:29736".into(), "--fps".into(), "90".into()]);
+        assert_eq!(cfg.pc2_addr, "10.0.0.5:29736");
+        assert_eq!(cfg.target_fps, 90);
+    }
+}

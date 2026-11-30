@@ -1,0 +1,416 @@
+//! PC2 Inference & Control Host (Windows 10 Laptop):
+//! 3 pipelined RAM-only threads optimized for Intel iGPU + multi-hour uptime:
+//! 1) UDP RX thread: non-blocking latest-frame-wins LZ4 decode into swap buffer
+//! 2) Vision thread: LUT/integer conditioning -> DirectML YOLO26 -> 10-frame memory
+//! 3) 1 kHz Control thread: inter-frame predicted ABCurves planning -> 4 Mbaud MAKCU HID
+
+mod classify;
+mod config;
+mod curve;
+mod grade;
+mod makcu_out;
+mod memory;
+mod net;
+mod types;
+
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use classify::Detector;
+use config::Config;
+use curve::{CurveSession, ObservationTarget};
+use grade::GradeWorkspace;
+use makcu_out::MakcuBridge;
+use memory::TemporalMemory;
+use net::{ReceivedMeta, UdpFrameReceiver};
+use types::Point;
+
+use windows::Win32::Media::{timeBeginPeriod, timeEndPeriod};
+use windows::Win32::System::Console::SetConsoleCtrlHandler;
+use windows::Win32::System::Power::{ES_CONTINUOUS, ES_SYSTEM_REQUIRED, SetThreadExecutionState};
+use windows::core::BOOL;
+
+static RUNNING: AtomicBool = AtomicBool::new(true);
+
+unsafe extern "system" fn ctrl_handler(_ctrl_type: u32) -> BOOL {
+    RUNNING.store(false, Ordering::SeqCst);
+    BOOL(1)
+}
+
+/// Prevents Windows 10 sleep and ensures 1 ms timer resolution while `pc2_controller` is open.
+struct LaptopRuntimeGuard;
+
+impl LaptopRuntimeGuard {
+    fn enter() -> Self {
+        unsafe {
+            timeBeginPeriod(1);
+            SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED);
+        }
+        Self
+    }
+}
+
+impl Drop for LaptopRuntimeGuard {
+    fn drop(&mut self) {
+        unsafe {
+            SetThreadExecutionState(ES_CONTINUOUS);
+            timeEndPeriod(1);
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct SharedSnapshot {
+    frame_seq: u64,
+    captured_at: Instant,
+    target: Option<ObservationTarget>,
+}
+
+/// Double-buffered slot decoupling UDP/LZ4 decode from DirectML GPU execution.
+struct LatestFrameMailbox {
+    state: Mutex<MailboxInner>,
+    ready: Condvar,
+}
+
+struct MailboxInner {
+    frame: Vec<u8>,
+    meta: ReceivedMeta,
+    has_new: bool,
+}
+
+impl LatestFrameMailbox {
+    fn new(raw_bytes: usize) -> Self {
+        Self {
+            state: Mutex::new(MailboxInner {
+                frame: vec![0u8; raw_bytes],
+                meta: ReceivedMeta::default(),
+                has_new: false,
+            }),
+            ready: Condvar::new(),
+        }
+    }
+
+    /// Swaps `buf` cleanly into the mailbox with zero allocations.
+    fn publish_swap(&self, buf: &mut Vec<u8>, meta: ReceivedMeta) {
+        if let Ok(mut g) = self.state.lock() {
+            std::mem::swap(&mut g.frame, buf);
+            g.meta = meta;
+            g.has_new = true;
+            self.ready.notify_one();
+        }
+    }
+
+    /// Waits briefly for a new frame and swaps it into `dst_buf` with zero copying.
+    fn take_swap(&self, dst_buf: &mut Vec<u8>, timeout: Duration) -> Option<ReceivedMeta> {
+        let mut g = self.state.lock().ok()?;
+        if !g.has_new {
+            let (guard, _) = self.ready.wait_timeout(g, timeout).ok()?;
+            g = guard;
+        }
+        if !g.has_new {
+            return None;
+        }
+        std::mem::swap(&mut g.frame, dst_buf);
+        let meta = g.meta;
+        g.has_new = false;
+        Some(meta)
+    }
+}
+
+fn ensure_abcurves_dll_env(cfg: &Config, cfg_path: Option<&std::path::Path>) {
+    if std::env::var_os("ABCURVES_LIBRARY").is_some() {
+        return;
+    }
+    let candidates = [
+        cfg.resolve_path("abcurves.dll", cfg_path),
+        cfg.resolve_path("vendor/abcurves/abcurves.dll", cfg_path),
+        PathBuf::from("abcurves.dll"),
+        PathBuf::from("vendor/abcurves/abcurves.dll"),
+    ];
+    for c in candidates {
+        if c.exists() {
+            unsafe { std::env::set_var("ABCURVES_LIBRARY", &c) };
+            break;
+        }
+    }
+}
+
+fn fatal_exit(msg: &str) -> ! {
+    eprintln!("FATAL: {msg}");
+    thread::sleep(Duration::from_secs(4));
+    std::process::exit(1);
+}
+
+fn main() {
+    let (cfg, cfg_path) = Config::load();
+    unsafe {
+        let _ = SetConsoleCtrlHandler(Some(ctrl_handler), true);
+    }
+    let _runtime_guard = LaptopRuntimeGuard::enter();
+    ensure_abcurves_dll_env(&cfg, cfg_path.as_deref());
+
+    let model_path = cfg.resolve_path(&cfg.detection.model_path, cfg_path.as_deref());
+    let mut detector = match Detector::open(&model_path, cfg.network.side as usize, &cfg.detection) {
+        Ok(d) => d,
+        Err(e) => fatal_exit(&format!("Detector init failed: {e}")),
+    };
+
+    let ab_model = match CurveSession::load_model(cfg.curve.commitment_ms) {
+        Ok(m) => m,
+        Err(e) => fatal_exit(&format!("ABCurves init failed: {e}")),
+    };
+
+    let mut receiver = match UdpFrameReceiver::bind(&cfg.network.listen_addr, cfg.network.side) {
+        Ok(r) => r,
+        Err(e) => fatal_exit(&format!("UDP bind {} failed: {e}", cfg.network.listen_addr)),
+    };
+
+    let makcu = loop {
+        if !RUNNING.load(Ordering::Relaxed) {
+            return;
+        }
+        match MakcuBridge::connect(&cfg.makcu) {
+            Ok(m) => break Arc::new(m),
+            Err(e) => {
+                eprintln!("Waiting for MAKCU device ({e}); retrying in 2s...");
+                thread::sleep(Duration::from_secs(2));
+            }
+        }
+    };
+
+    println!(
+        "PC2 active | UDP {} | Model {} | ABCurves {}ms | MAKCU {} (gate: {}) | WakeLock ON",
+        cfg.network.listen_addr,
+        model_path.display(),
+        cfg.curve.commitment_ms,
+        makcu.port_name(),
+        cfg.makcu.gate_button
+    );
+
+    let side = cfg.network.side as usize;
+    let raw_bytes = side * side * 3;
+    let mailbox = Arc::new(LatestFrameMailbox::new(raw_bytes));
+    let shared = Arc::new(Mutex::new(None::<SharedSnapshot>));
+
+    // Thread 1: Dedicated UDP receive & LZ4 decode (overlaps cleanly with iGPU inference).
+    let rx_mailbox = Arc::clone(&mailbox);
+    let rx_thread = thread::spawn(move || {
+        let mut rx_buf = vec![0u8; raw_bytes];
+        while RUNNING.load(Ordering::Relaxed) {
+            match receiver.recv_latest(&mut rx_buf) {
+                Ok(Some(meta)) => rx_mailbox.publish_swap(&mut rx_buf, meta),
+                Ok(None) => {}
+                Err(e) => {
+                    eprintln!("UDP recv error: {e}");
+                    thread::sleep(Duration::from_millis(50));
+                }
+            }
+        }
+    });
+
+    // Thread 2: 1 kHz ABCurves planner + MAKCU serial HID emitter.
+    let ctrl_shared = Arc::clone(&shared);
+    let ctrl_makcu = Arc::clone(&makcu);
+    let ctrl_cfg = cfg.curve.clone();
+    let control_thread = thread::spawn(move || {
+        unsafe { SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED) };
+        let mut planner = match CurveSession::create_planner(&ab_model, 7) {
+            Ok(p) => p,
+            Err(e) => {
+                eprintln!("ABCurves planner creation failed: {e}");
+                RUNNING.store(false, Ordering::SeqCst);
+                return;
+            }
+        };
+        let mut curve = match CurveSession::new(&mut planner, ctrl_cfg) {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("ABCurves segment controller failed: {e}");
+                RUNNING.store(false, Ordering::SeqCst);
+                return;
+            }
+        };
+
+        let tick = Duration::from_micros(1000);
+        let mut next_tick = Instant::now();
+        let mut last_seq = 0u64;
+        let mut was_gated = false;
+        let mut health_counter = 0u32;
+
+        while RUNNING.load(Ordering::Relaxed) {
+            let now = Instant::now();
+            if now < next_tick {
+                let rem = next_tick - now;
+                if rem > Duration::from_micros(1500) {
+                    thread::sleep(rem - Duration::from_micros(500));
+                }
+                while Instant::now() < next_tick {
+                    std::hint::spin_loop();
+                }
+            }
+            next_tick += tick;
+            if Instant::now() > next_tick + Duration::from_millis(5) {
+                next_tick = Instant::now() + tick;
+            }
+
+            health_counter = health_counter.wrapping_add(1);
+            if health_counter % 2000 == 0 {
+                ctrl_makcu.ensure_stream_active();
+            }
+
+            let gated = ctrl_makcu.is_gate_held();
+            if !gated {
+                if was_gated {
+                    curve.reset();
+                    was_gated = false;
+                }
+                continue;
+            }
+            if !was_gated {
+                curve.reset();
+                was_gated = true;
+                if let Ok(guard) = ctrl_shared.lock()
+                    && let Some(snap) = *guard
+                {
+                    last_seq = snap.frame_seq.saturating_sub(1);
+                }
+            }
+
+            let maybe_snap = ctrl_shared.lock().ok().and_then(|g| *g);
+            if let Some(snap) = maybe_snap
+                && snap.frame_seq > last_seq
+            {
+                last_seq = snap.frame_seq;
+                let age_us = snap.captured_at.elapsed().as_micros() as i64;
+                if age_us <= 240_000 {
+                    if let Err(e) = curve.observe(snap.target, age_us) {
+                        eprintln!("ABCurves observe reset ({e})");
+                        curve.reset();
+                    }
+                }
+            }
+
+            match curve.step_1ms() {
+                Ok((dx, dy)) => ctrl_makcu.move_xy(dx, dy),
+                Err(e) => {
+                    eprintln!("ABCurves step reset ({e})");
+                    curve.reset();
+                }
+            }
+        }
+    });
+
+    // Main Thread: RAM conditioning -> DirectML YOLO26 -> 10-frame memory.
+    let mut rgb = vec![0u8; raw_bytes];
+    let mut grade_ws = GradeWorkspace::new(side);
+    let mut memory = TemporalMemory::new(
+        cfg.network.side,
+        cfg.memory.clone(),
+        cfg.detection.clone(),
+        cfg.curve.clone(),
+    );
+    let epoch = Instant::now();
+    let mut stats_at = Instant::now();
+    let mut stats_frames = 0u64;
+    let mut ema_grade_ms = 0.0f32;
+    let mut ema_infer_ms = 0.0f32;
+    let mut gate_was_held = false;
+
+    while RUNNING.load(Ordering::Relaxed) {
+        let Some(meta) = mailbox.take_swap(&mut rgb, Duration::from_millis(50)) else {
+            continue;
+        };
+
+        let gated = makcu.is_gate_held();
+        if !gated && gate_was_held {
+            memory.reset_on_gate_release();
+        }
+        gate_was_held = gated;
+
+        let t0 = Instant::now();
+        grade::apply(&mut rgb, side, &cfg.conditioning, &mut grade_ws);
+        let g_ms = t0.elapsed().as_secs_f32() * 1000.0;
+
+        let t1 = Instant::now();
+        let dets = match detector.detect(&rgb, side) {
+            Ok(d) => d,
+            Err(e) => {
+                eprintln!("Inference error: {e}");
+                continue;
+            }
+        };
+        let i_ms = t1.elapsed().as_secs_f32() * 1000.0;
+        ema_grade_ms = if ema_grade_ms == 0.0 {
+            g_ms
+        } else {
+            ema_grade_ms * 0.85 + g_ms * 0.15
+        };
+        ema_infer_ms = if ema_infer_ms == 0.0 {
+            i_ms
+        } else {
+            ema_infer_ms * 0.85 + i_ms * 0.15
+        };
+
+        let sent = makcu.take_sent_counts();
+        let ts_us = if meta.sender_ts_us > 0 {
+            meta.sender_ts_us
+        } else {
+            epoch.elapsed().as_micros() as u64
+        };
+        let aim = memory.update(
+            &rgb,
+            side,
+            ts_us,
+            meta.full_width,
+            meta.full_height,
+            sent,
+            &dets,
+        );
+
+        let snap = SharedSnapshot {
+            frame_seq: meta.seq,
+            captured_at: meta.receipt_at.unwrap_or_else(Instant::now),
+            target: aim.map(|a| ObservationTarget {
+                error_px: a.error_px,
+                vel_px_s: a.vel_px_s,
+                counts_per_px: a.counts_per_px,
+                full_width: a.full_width,
+            }),
+        };
+        if let Ok(mut guard) = shared.lock() {
+            *guard = Some(snap);
+        }
+
+        stats_frames += 1;
+        if stats_at.elapsed() >= Duration::from_secs(5) {
+            let fps = stats_frames as f32 / stats_at.elapsed().as_secs_f32().max(0.01);
+            let cpp: Point = memory.counts_per_px();
+            let tgt_str = match aim {
+                Some(a) => format!("#{}", a.track_id),
+                None => "-".to_owned(),
+            };
+            println!(
+                "Stats | {:.1} fps | grade {:.1}ms | infer {:.1}ms | conf {:.2} | bodies {} | tgt {} | cpp ({:.2}, {:.2}) | gate {} | makcu {}",
+                fps,
+                ema_grade_ms,
+                ema_infer_ms,
+                detector.current_threshold(),
+                dets.bodies.len(),
+                tgt_str,
+                cpp.x,
+                cpp.y,
+                if gated { "ON" } else { "OFF" },
+                if makcu.is_connected() { "OK" } else { "RECONNECTING" }
+            );
+            stats_frames = 0;
+            stats_at = Instant::now();
+        }
+    }
+
+    let _ = rx_thread.join();
+    let _ = control_thread.join();
+    println!("PC2 stopped cleanly.");
+}

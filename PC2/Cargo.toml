@@ -1,0 +1,28 @@
+[package]
+name = "pc2_controller"
+version = "0.1.0"
+edition = "2024"
+description = "Dual-PC inference, 10-frame memory, ABCurves motion planner, and MAKCU controller"
+
+[dependencies]
+abcurves-native = { path = "vendor/abcurves/rust/abcurves" }
+lz4_flex = { version = "0.11", default-features = false, features = ["safe-decode"] }
+makcu = "0.3"
+ort = { version = "2.0.0-rc.15", features = ["directml"] }
+serde = { version = "1", features = ["derive"] }
+toml = "0.8"
+
+[dependencies.windows]
+version = "0.62"
+features = [
+    "Win32_Media",
+    "Win32_Networking_WinSock",
+    "Win32_System_Console",
+    "Win32_System_Power",
+]
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true

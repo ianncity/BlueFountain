@@ -1,0 +1,231 @@
+//! TOML runtime configuration for `pc2_controller`.
+
+use serde::Deserialize;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(default)]
+pub struct Config {
+    pub network: NetworkConfig,
+    pub conditioning: ConditioningConfig,
+    pub detection: DetectionConfig,
+    pub memory: MemoryConfig,
+    pub curve: CurveConfig,
+    pub makcu: MakcuConfig,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(default)]
+pub struct NetworkConfig {
+    pub listen_addr: String,
+    pub side: u32,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(default)]
+pub struct ConditioningConfig {
+    pub sharpen: f32,
+    pub contrast: f32,
+    pub saturation: f32,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(default)]
+pub struct DetectionConfig {
+    pub model_path: String,
+    pub base_conf: f32,
+    pub relaxed_conf: f32,
+    pub relax_frames: u32,
+    pub infer_threads: usize,
+    pub head_frac: f32,
+    pub torso_frac: f32,
+    pub legs_frac: f32,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(default)]
+pub struct MemoryConfig {
+    pub history_len: usize,
+    pub miss_expire_frames: u32,
+    pub kill_lock_frames: u32,
+    pub dead_lock_frames: u32,
+    pub step_up_ms: u64,
+    pub max_acquire_px: f32,
+    pub init_counts_per_px: f32,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(default)]
+pub struct CurveConfig {
+    pub commitment_ms: u32,
+    pub seed_hfov_deg: f32,
+    pub deadband_enter_px: f32,
+    pub deadband_exit_px: f32,
+    pub lead_ms: f32,
+    pub max_lead_px: f32,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(default)]
+pub struct MakcuConfig {
+    pub port: String,
+    pub gate_button: String,
+}
+
+impl Default for NetworkConfig {
+    fn default() -> Self {
+        Self {
+            listen_addr: "0.0.0.0:29736".to_owned(),
+            side: 736,
+        }
+    }
+}
+
+impl Default for ConditioningConfig {
+    fn default() -> Self {
+        Self {
+            sharpen: 0.25,
+            contrast: 1.08,
+            saturation: 1.12,
+        }
+    }
+}
+
+impl Default for DetectionConfig {
+    fn default() -> Self {
+        Self {
+            model_path: "model/detector.onnx".to_owned(),
+            base_conf: 0.32,
+            relaxed_conf: 0.28,
+            relax_frames: 15,
+            infer_threads: 2,
+            head_frac: 0.14,
+            torso_frac: 0.34,
+            legs_frac: 0.72,
+        }
+    }
+}
+
+impl Default for MemoryConfig {
+    fn default() -> Self {
+        Self {
+            history_len: 10,
+            miss_expire_frames: 12,
+            kill_lock_frames: 12,
+            dead_lock_frames: 10,
+            step_up_ms: 45,
+            max_acquire_px: 320.0,
+            init_counts_per_px: 1.15,
+        }
+    }
+}
+
+impl Default for CurveConfig {
+    fn default() -> Self {
+        Self {
+            commitment_ms: 16,
+            seed_hfov_deg: 83.0,
+            deadband_enter_px: 2.0,
+            deadband_exit_px: 3.2,
+            lead_ms: 28.0,
+            max_lead_px: 36.0,
+        }
+    }
+}
+
+impl Default for MakcuConfig {
+    fn default() -> Self {
+        Self {
+            port: "auto".to_owned(),
+            gate_button: "right".to_owned(),
+        }
+    }
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            network: NetworkConfig::default(),
+            conditioning: ConditioningConfig::default(),
+            detection: DetectionConfig::default(),
+            memory: MemoryConfig::default(),
+            curve: CurveConfig::default(),
+            makcu: MakcuConfig::default(),
+        }
+    }
+}
+
+impl Config {
+    /// Loads `pc2.toml` next to the binary or in CWD, falling back to safe defaults.
+    pub fn load() -> (Self, Option<PathBuf>) {
+        let mut candidates = Vec::with_capacity(2);
+        if let Ok(exe) = std::env::current_exe()
+            && let Some(dir) = exe.parent()
+        {
+            candidates.push(dir.join("pc2.toml"));
+        }
+        candidates.push(Path::new("pc2.toml").to_path_buf());
+
+        for path in candidates {
+            if let Ok(raw) = fs::read_to_string(&path) {
+                match toml::from_str::<Self>(&raw) {
+                    Ok(mut cfg) => {
+                        cfg.clamp();
+                        return (cfg, Some(path));
+                    }
+                    Err(e) => {
+                        eprintln!("Invalid config in {}: {e}; using defaults", path.display());
+                        break;
+                    }
+                }
+            }
+        }
+        let mut def = Self::default();
+        def.clamp();
+        (def, None)
+    }
+
+    /// Resolves a relative asset path first next to `pc2.toml` / exe, then CWD.
+    pub fn resolve_path(&self, rel: &str, config_path: Option<&Path>) -> PathBuf {
+        let p = Path::new(rel);
+        if p.is_absolute() && p.exists() {
+            return p.to_path_buf();
+        }
+        if let Some(cfg_dir) = config_path.and_then(|cp| cp.parent()) {
+            let joined = cfg_dir.join(p);
+            if joined.exists() {
+                return joined;
+            }
+        }
+        if let Ok(exe) = std::env::current_exe()
+            && let Some(dir) = exe.parent()
+        {
+            let joined = dir.join(p);
+            if joined.exists() {
+                return joined;
+            }
+        }
+        p.to_path_buf()
+    }
+
+    fn clamp(&mut self) {
+        self.network.side = self.network.side.clamp(64, 2048);
+        self.conditioning.sharpen = self.conditioning.sharpen.clamp(0.0, 1.0);
+        self.conditioning.contrast = self.conditioning.contrast.clamp(0.5, 2.0);
+        self.conditioning.saturation = self.conditioning.saturation.clamp(0.0, 2.5);
+        self.detection.base_conf = self.detection.base_conf.clamp(0.05, 0.95);
+        self.detection.relaxed_conf = self
+            .detection
+            .relaxed_conf
+            .clamp(0.05, self.detection.base_conf);
+        self.detection.infer_threads = self.detection.infer_threads.clamp(1, 16);
+        self.memory.history_len = self.memory.history_len.clamp(2, 32);
+        self.memory.init_counts_per_px = self.memory.init_counts_per_px.clamp(0.1, 10.0);
+        self.curve.commitment_ms = match self.curve.commitment_ms {
+            8 | 16 | 32 => self.curve.commitment_ms,
+            _ => 16,
+        };
+        self.curve.seed_hfov_deg = self.curve.seed_hfov_deg.clamp(30.0, 140.0);
+    }
+}

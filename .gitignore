@@ -1,0 +1,14 @@
+# Keep repository strictly focused on PC1 & PC2 client crates
+*
+!.gitignore
+!README.md
+
+!PC1/
+!PC1/**
+PC1/target/
+PC1/Cargo.lock
+
+!PC2/
+!PC2/**
+PC2/target/
+PC2/Cargo.lock
