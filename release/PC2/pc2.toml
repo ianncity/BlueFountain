@@ -1,0 +1,51 @@
+[network]
+# Local UDP listen address for frames coming from PC1:
+listen_addr = "0.0.0.0:29736"
+side = 736
+
+[conditioning]
+# PC2-only RAM image conditioning applied before DirectML inference:
+sharpen = 0.25          # Contrast Adaptive Sharpening (matches process.ps1 cas=0.25)
+contrast = 1.15         # Moderate local/global contrast boost (1.0 = neutral)
+saturation = 1.22       # Moderate saturation boost (1.0 = neutral)
+
+[detection]
+model_path = "model/detector.onnx"
+base_conf = 0.32
+relaxed_conf = 0.28
+relax_frames = 15
+infer_threads = 2
+# Part priority ratios inside a grouped figure box if a specific part box is missing:
+head_frac = 0.14
+torso_frac = 0.34
+legs_frac = 0.72
+
+[memory]
+# Per-tracklet 10-frame temporal memory & targeting:
+history_len = 10
+miss_expire_frames = 12
+kill_lock_frames = 12
+dead_lock_frames = 10
+# Closest-visible-part -> head migration duration in milliseconds (humanlike ~150-200 ms):
+step_up_ms = 175
+# Maximum target acquisition radius from center crosshair (320 px radius = 640x640 circle):
+max_acquire_px = 320.0
+# Initial counts-per-pixel seed (auto-adapts continuously in X and Y from pan feedback):
+init_counts_per_px = 1.15
+
+[curve]
+# Embedded ABCurves commitment interval in milliseconds (8, 16, or 32):
+commitment_ms = 16
+# Nominal perspective HFOV seed in degrees for pixel->angular conversion (adaptive via X/Y scale):
+seed_hfov_deg = 83.0
+# Optional manual deadband / lead overrides (0.0 lets native ABCurves handle settling & pursuit directly):
+deadband_enter_px = 0.0
+deadband_exit_px = 0.0
+lead_ms = 0.0
+max_lead_px = 36.0
+
+[makcu]
+# Serial COM port ("auto" for USB VID/PID discovery, or explicit e.g. "COM4"):
+port = "auto"
+# Button holding gate read from MAKCU passthrough ("right", "left", "middle", "side1", "side2"):
+gate_button = "right"

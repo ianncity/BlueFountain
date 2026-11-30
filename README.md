@@ -4,20 +4,22 @@ Dual-PC real-time vision, per-tracklet temporal memory, ABCurves motion planning
 
 ## Repository Layout
 
-- **`PC1/`** — Discrete game-PC sender (`pc1_sender.exe`, ~207 KB standalone).
-  - Standard Windows DXGI Desktop Duplication (`IDXGIOutputDuplication`), center `736×736` crop, LZ4-compressed MTU-safe UDP chunks.
+- **`release/`** — Ready-to-run binary bundles committed directly in the repo (`release/PC1/` and `release/PC2/`) containing compiled `.exe`s, DLLs, configs, and `model/detector.onnx`.
+- **`PC1/`** — Game-PC sender (`pc1_sender.exe`, ~220 KB standalone).
+  - DXGI Desktop Duplication (`IDXGIOutput5::DuplicateOutput1` / `IDXGIOutputDuplication`), center `736×736` crop, LZ4-compressed `"BF02"` UDP chunks with XOR parity FEC.
   - Strictly RAM-only: zero disk writes, zero overlays/hooks, zero mouse/input crates or APIs.
 - **`PC2/`** — Inference & control host (`pc2_controller.exe`) for a Windows 10 laptop.
   - Prevents OS sleep while open (`SetThreadExecutionState`).
-  - Reassembles UDP frames in RAM, applies PC2-side image conditioning (`CAS 0.25` sharpening + contrast + saturation), and runs 6-class YOLO26 (`head`, `torso`, `legs`, `alibi`, `kill`, `dead`) via DirectML (`PC2/model/detector.onnx`).
-  - **10-frame per-tracklet memory (`PC2/src/memory.rs`):** 2-level masked Camera-Motion Compensation (`±224 px`), color-assisted body matching, crosshair-gated 1–4 frame `kill` pulse debounce & vanished-corpse isolation (so killing target `B` never marks enemies `E`/`H` as dead), torso-first-when-closer-then-head stepping, and online X/Y `counts_per_pixel` adaptation.
-  - **Motion & Hardware (`PC2/src/curve.rs`, `PC2/src/makcu_out.rs`):** Integrates `abcurves.dll` (`dexmEl/ABCurves-Lib` Continuous Planner) at 1 kHz and emits fire-and-forget moves over a **MAKCU** board at `4,000,000` baud gated by Right Mouse Button hold.
-- **Root scripts** — Dataset preparation, training, annotation review, and ONNX export (`manual_annotator.py`, `prepare_full_dataset.py`, `train_model.py`, `export_onnx.py`, `AutoBound.py`).
+  - Reassembles `"BF02"` UDP frames with XOR FEC recovery, applies PC2-side image conditioning (`CAS 0.25`, `contrast 1.15`, `saturation 1.22`), and runs 6-class YOLO26 (`head`, `torso`, `legs`, `alibi`, `kill`, `dead`) via DirectML (`PC2/model/detector.onnx`).
+  - **10-frame per-tracklet memory (`PC2/src/memory.rs`):** 2-level sub-pixel masked CMC, `OneEuroFilter` smoothing, manual target switching, crosshair-gated 1–4 frame `kill` pulse & vanished-corpse isolation, closest-visible-part (`legs`/`torso`) -> `154–196 ms` head migration, firing calibration freeze, and online X/Y `counts_per_pixel` adaptation.
+  - **Motion & Hardware (`PC2/src/curve.rs`, `PC2/src/makcu_out.rs`):** Pure `abcurves.dll` (`dexmEl/ABCurves-Lib` Continuous Planner, `16 ms` commitment) at 1 kHz over a **MAKCU** board at `4,000,000` baud gated by Right Mouse Button hold.
 
 ## Quick Setup
 
 ### 1. PC1 (Game PC)
-Build with `cargo build --release` in `PC1/` and run `pc1_sender.exe`. By default (`pc2_addr = "auto"` in `PC1/pc1.toml`), PC1 automatically discovers PC2 on the LAN over UDP port `29736` (zero IP config needed). Run the game in **Borderless Windowed** mode (DWM flip-model) for lowest-latency DXGI Desktop Duplication capture without `DXGI_ERROR_ACCESS_LOST` or black frames on focus transitions.
+Copy `release/PC1/` (`pc1_sender.exe` + `pc1.toml`) to PC1 (or build from source with `cargo build --release` in `PC1/`) and run `pc1_sender.exe`. By default (`pc2_addr = "auto"`), PC1 auto-discovers PC2 on the LAN over UDP port `29736` (zero IP config needed).
+
+- **Fullscreen capture:** Keep Windows **Fullscreen Optimizations** enabled (default on Windows 10/11 — do not tick *"Disable fullscreen optimizations"* in the game `.exe` compatibility properties, or legacy Exclusive Fullscreen bypasses DWM and causes `DXGI_ERROR_ACCESS_LOST` on Desktop Duplication). `pc1_sender.exe` supports `DuplicateOutput1` (8-bit/10-bit/HDR fullscreen) and Borderless Windowed with automatic mode-switch recovery.
 
 ### 2. PC2 (Windows 10 Laptop)
 Ensure Windows stays active when the lid is closed (one-time power config):
@@ -26,4 +28,4 @@ powercfg /setacvalueindex SCHEME_CURRENT SUB_BUTTONS LIDACTION 0
 powercfg /setdcvalueindex SCHEME_CURRENT SUB_BUTTONS LIDACTION 0
 powercfg /setactive SCHEME_CURRENT
 ```
-Plug the mouse through the **MAKCU** board connected to PC2, place `pc2_controller.exe` alongside `abcurves.dll`, `DirectML.dll`, `pc2.toml`, and `model/detector.onnx`, and run `pc2_controller.exe` (allow Windows Firewall private-network UDP port `29736` on PC2 so auto-discovery succeeds).
+Set your mouse's polling rate to **`1000 Hz`** (saved to onboard memory), plug the mouse through the **MAKCU** board connected to PC2, copy `release/PC2/` (`pc2_controller.exe`, `abcurves.dll`, `DirectML.dll`, `pc2.toml`, and `model/detector.onnx`) to PC2, and run `pc2_controller.exe` (allow Windows Firewall Private-network UDP port `29736` on PC2 for auto-discovery).

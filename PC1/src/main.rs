@@ -13,6 +13,7 @@ use config::Config;
 use net::{FrameMeta, UdpFrameSender, discover_pc2_once};
 use windows::Win32::Media::{timeBeginPeriod, timeEndPeriod};
 use windows::Win32::System::Console::SetConsoleCtrlHandler;
+use windows::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext};
 use windows::core::BOOL;
 
 static RUNNING: AtomicBool = AtomicBool::new(true);
@@ -71,6 +72,7 @@ fn sleep_interruptible(total: Duration) {
 fn main() {
     let cfg = Config::load();
     unsafe {
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let _ = SetConsoleCtrlHandler(Some(ctrl_handler), true);
     }
     let _timer_guard = TimerPeriodGuard::new();

@@ -1,4 +1,4 @@
-# Keep repository strictly focused on PC1 & PC2 client crates
+# Keep repository focused on PC1 & PC2 client crates and ready-to-run release bundles
 *
 !.gitignore
 !README.md
@@ -12,3 +12,6 @@ PC1/Cargo.lock
 !PC2/**
 PC2/target/
 PC2/Cargo.lock
+
+!release/
+!release/**

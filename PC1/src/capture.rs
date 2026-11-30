@@ -16,7 +16,7 @@ use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory1, DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_DEVICE_REMOVED,
     DXGI_ERROR_DEVICE_RESET, DXGI_ERROR_INVALID_CALL, DXGI_ERROR_NOT_CURRENTLY_AVAILABLE,
     DXGI_ERROR_SESSION_DISCONNECTED, DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO,
-    IDXGIAdapter, IDXGIFactory1, IDXGIOutput1, IDXGIOutputDuplication, IDXGIResource,
+    IDXGIAdapter, IDXGIFactory1, IDXGIOutput1, IDXGIOutput5, IDXGIOutputDuplication, IDXGIResource,
 };
 use windows::core::{HRESULT, Interface};
 
@@ -147,9 +147,23 @@ impl Session {
 
             let device = device.ok_or("D3D11CreateDevice returned no device")?;
             let context = context.ok_or("D3D11CreateDevice returned no context")?;
-            let dupl = output1
-                .DuplicateOutput(&device)
-                .map_err(|e| format!("DuplicateOutput: {e}"))?;
+
+            // Prefer DuplicateOutput1 (Windows 10+) so 10-bit/HDR fullscreen swapchains pass through directly.
+            let supported_formats = [
+                DXGI_FORMAT_B8G8R8A8_UNORM,
+                DXGI_FORMAT_R8G8B8A8_UNORM,
+                DXGI_FORMAT_R10G10B10A2_UNORM,
+                DXGI_FORMAT_R16G16B16A16_FLOAT,
+            ];
+            let dupl = if let Ok(output5) = chosen_output.cast::<IDXGIOutput5>()
+                && let Ok(d) = output5.DuplicateOutput1(&device, 0, &supported_formats)
+            {
+                d
+            } else {
+                output1
+                    .DuplicateOutput(&device)
+                    .map_err(|e| format!("DuplicateOutput: {e}"))?
+            };
             let dupl_desc = dupl.GetDesc();
             let full_width = dupl_desc.ModeDesc.Width.max(1);
             let full_height = dupl_desc.ModeDesc.Height.max(1);
@@ -192,8 +206,12 @@ impl Session {
         }
         let _guard = FrameReleaseGuard(&self.dupl);
 
-        // Skip hardware-cursor-only updates once an initial desktop frame is captured.
-        if self.has_surface && info.LastPresentTime == 0 && info.AccumulatedFrames == 0 {
+        // Skip pointer-only wakes without dropping hardware-flipped fullscreen frames.
+        if self.has_surface
+            && info.LastPresentTime == 0
+            && info.AccumulatedFrames == 0
+            && info.LastMouseUpdateTime != 0
+        {
             return Ok(CaptureStatus::Unchanged);
         }
 
