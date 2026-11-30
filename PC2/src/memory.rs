@@ -502,7 +502,7 @@ impl TemporalMemory {
 
         let prev_active_id = self.active_id;
         let selected_idx = match (prev_active_id, best_idx) {
-            (Some(aid), Some(bi)) if self.tracks[bi].id != aid => {
+            (Some(aid), Some(bi)) => {
                 if let Some(cur_idx) = self.tracks.iter().position(|t| {
                     t.id == aid
                         && t.last_seen_frame == frame_idx
@@ -510,15 +510,34 @@ impl TemporalMemory {
                         && t.bounds.center().dist(centre) <= self.mem_cfg.max_acquire_px
                 }) {
                     let cur_dist = self.tracks[cur_idx].bounds.center().dist(centre);
-                    let best_c = self.tracks[bi].bounds.center();
                     let cur_c = self.tracks[cur_idx].bounds.center();
 
-                    // Did user intentionally push mouse toward the alternative candidate?
-                    let steered_to_other = user_steered_toward(manual_aim, manual_mag, cur_c, best_c, centre);
-                    let clearly_closer = best_raw_dist < cur_dist * 0.85
-                        || (best_raw_dist + 12.0 < cur_dist && cur_dist > 55.0);
+                    // Check if user moved noticeably away from current target toward ANY living candidate.
+                    let steered_idx = if manual_mag >= 22.0 {
+                        self.tracks
+                            .iter()
+                            .enumerate()
+                            .filter(|&(i, t)| {
+                                i != cur_idx
+                                    && t.last_seen_frame == frame_idx
+                                    && !t.is_dead_locked(frame_idx)
+                                    && t.bounds.center().dist(centre) <= self.mem_cfg.max_acquire_px
+                                    && user_steered_toward(manual_aim, manual_mag, cur_c, t.bounds.center(), centre)
+                            })
+                            .min_by(|(_, a), (_, b)| {
+                                a.bounds.center().dist(centre).total_cmp(&b.bounds.center().dist(centre))
+                            })
+                            .map(|(i, _)| i)
+                    } else {
+                        None
+                    };
 
-                    if steered_to_other || clearly_closer {
+                    if let Some(target_idx) = steered_idx {
+                        Some(target_idx)
+                    } else if self.tracks[bi].id != aid
+                        && (best_raw_dist < cur_dist * 0.85
+                            || (best_raw_dist + 12.0 < cur_dist && cur_dist > 55.0))
+                    {
                         Some(bi)
                     } else {
                         Some(cur_idx)
@@ -625,8 +644,8 @@ fn user_steered_toward(
     let len_c = (to_cur_x * to_cur_x + to_cur_y * to_cur_y).sqrt().max(1.0);
     let align_cur = (ux * to_cur_x + uy * to_cur_y) / len_c;
 
-    // Moved cleanly in the direction of `other` (away from `cur`) OR crossed closer to `other`.
-    align_other > 0.50 && (align_other > align_cur + 0.25 || len_o <= len_c * 1.10)
+    // Moved cleanly in the direction of `other` (away from `cur`) even if `other` is still slightly farther.
+    align_other > 0.60 && align_cur < 0.15
 }
 
 fn kill_match_cost(
@@ -1289,12 +1308,13 @@ mod tests {
         let out2 = mem.update(&[], 736, 32_000, 2560, 1440, (0, 0), &d2).unwrap();
         assert_ne!(out2.track_id, id_left, "must switch cleanly to right target when mouse moves toward it");
 
-        // Also test user_steered_toward geometric helper directly
+        // Also test user_steered_toward geometric helper when Left is still closer than Right (-80 vs +190),
+        // moving decisively right (+40) away from Left toward Right immediately transfers tracking.
         assert!(user_steered_toward(
-            Point::new(28.0, 0.0),
-            28.0,
-            Point::new(310.0, 368.0),
-            Point::new(420.0, 368.0),
+            Point::new(40.0, 0.0),
+            40.0,
+            Point::new(288.0, 368.0), // 80px left of center
+            Point::new(558.0, 368.0), // 190px right of center
             Point::new(368.0, 368.0),
         ));
     }
