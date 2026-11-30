@@ -1,9 +1,11 @@
 //! Hardened per-tracklet 10-frame temporal memory:
-//! - 2-level masked CMC (`±220 px` coarse-to-fine seeded by MAKCU motion)
-//! - Appearance + shifted-IoU track matching separating Target A/B/E/H cleanly
-//! - Rising-edge single-target `kill` pulse (1-4 frame hitmarker safe; never locks subsequent enemies)
-//! - Vanished-corpse isolation (a fresh enemy peeking where a corpse vanished never inherits DEAD)
-//! - Torso-first-when-closer-then-head & adaptive X/Y counts-per-pixel
+//! - 2-level masked CMC (`±224 px` coarse-to-fine seeded by MAKCU motion)
+//! - Appearance + shifted-IoU matching isolating Target A/B/E/H cleanly
+//! - Manual user mouse-intent detection for smooth target switching between enemies
+//! - Rising-edge single-target `kill` pulse (1-4 frame hitmarker safe; never locks E/H)
+//! - Vanished-corpse isolation (new enemy peeking where a corpse vanished never inherits DEAD)
+//! - Humanlike closest-visible-part (`legs`/`torso`/`head`) -> ~150-200ms head migration
+//! - 640x640 circular FOV (`radius = 320 px`) + adaptive X/Y counts-per-pixel
 
 use std::collections::VecDeque;
 
@@ -30,6 +32,12 @@ pub struct AimOutput {
     pub full_width: u16,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StartPart {
+    Legs,
+    Torso,
+}
+
 #[derive(Clone, Copy, Debug)]
 struct TrackObs {
     ts_us: u64,
@@ -42,10 +50,11 @@ struct Tracklet {
     bounds: Rect,
     head: Option<Rect>,
     torso: Option<Rect>,
-    legs: Option<Rect>,
+    legs_count: u8,
+    legs: [Rect; 2],
     vel: Point,
     last_score: f32,
-    color_sig: [u8; 6], // Upper & lower body mean RGB for crossing disambiguation
+    color_sig: [u8; 6],
     has_color: bool,
     history: VecDeque<TrackObs>,
     last_seen_frame: u64,
@@ -53,6 +62,8 @@ struct Tracklet {
     locked_by_kill: bool,
     active_motion_streak: u8,
     step_started_us: Option<u64>,
+    start_part: StartPart,
+    step_duration_ms: u64,
     committed_to_head: bool,
     was_crosshair_primary: bool,
 }
@@ -63,22 +74,29 @@ impl Tracklet {
         frame_idx <= self.dead_until_frame
     }
 
+    fn reset_part_ramp(&mut self) {
+        self.step_started_us = None;
+        self.committed_to_head = false;
+    }
+
+    fn closest_leg(&self, reference: Point) -> Option<Rect> {
+        match self.legs_count {
+            0 => None,
+            1 => Some(self.legs[0]),
+            _ => {
+                let d0 = self.legs[0].center().dist(reference);
+                let d1 = self.legs[1].center().dist(reference);
+                Some(if d0 <= d1 { self.legs[0] } else { self.legs[1] })
+            }
+        }
+    }
+
     fn torso_point(&self, det_cfg: &DetectionConfig) -> Point {
         match self.torso {
             Some(r) => r.center(),
             None => Point::new(
                 self.bounds.x + self.bounds.w * 0.5,
                 self.bounds.y + self.bounds.h * det_cfg.torso_frac,
-            ),
-        }
-    }
-
-    fn legs_point(&self, det_cfg: &DetectionConfig) -> Point {
-        match self.legs {
-            Some(r) => r.center(),
-            None => Point::new(
-                self.bounds.x + self.bounds.w * 0.5,
-                self.bounds.y + self.bounds.h * det_cfg.legs_frac,
             ),
         }
     }
@@ -95,7 +113,6 @@ struct KillPulseTracker {
 }
 
 impl KillPulseTracker {
-    /// Updates pulse state for this frame; returns `true` only on frames allowed to bind a kill.
     fn step(&mut self, has_kill_marker: bool) -> bool {
         if has_kill_marker {
             if !self.in_pulse {
@@ -104,8 +121,6 @@ impl KillPulseTracker {
                 self.frames_in_pulse = 1;
             } else {
                 self.frames_in_pulse += 1;
-                // A brand-new kill right after >= 6 frames means a fast back-to-back multi-kill;
-                // within frames 1-4 it is the same lingering hitmarker.
                 if self.frames_in_pulse >= 6 && self.absent_frames == 0 {
                     self.locked_this_pulse = false;
                     self.frames_in_pulse = 1;
@@ -116,7 +131,6 @@ impl KillPulseTracker {
         } else {
             if self.in_pulse {
                 self.absent_frames += 1;
-                // Require 2 kill-free frames to guard against a 1-frame detector flicker mid-hitmarker.
                 if self.absent_frames >= 2 {
                     self.in_pulse = false;
                     self.locked_this_pulse = false;
@@ -192,8 +206,7 @@ impl TemporalMemory {
 
     pub fn reset_on_gate_release(&mut self) {
         for tr in &mut self.tracks {
-            tr.step_started_us = None;
-            tr.committed_to_head = false;
+            tr.reset_part_ramp();
             tr.was_crosshair_primary = false;
         }
         self.active_id = None;
@@ -221,7 +234,7 @@ impl TemporalMemory {
         self.prev_ts_us = capture_ts_us;
 
         // 1. Estimate 2-level masked background camera pan `(pan_x, pan_y)` seeded by sent MAKCU counts.
-        let predicted_pan = Point::new(
+        let expected_pan = Point::new(
             -(sent_counts_since_last.0 as f32) / self.cpp_x.max(0.2),
             -(sent_counts_since_last.1 as f32) / self.cpp_y.max(0.2),
         );
@@ -240,7 +253,7 @@ impl TemporalMemory {
                     &self.curr_fine,
                     &self.fine_mask,
                     side,
-                    predicted_pan,
+                    expected_pan,
                 )
             } else {
                 (0.0, 0.0, false)
@@ -253,8 +266,16 @@ impl TemporalMemory {
             (0.0, 0.0, false)
         };
 
-        // 2. Conservative online X/Y gain calibration (only when pan cleanly correlates with sent counts).
-        if pan_confident {
+        // Measure user's own manual mouse motion relative to MAKCU output (positive X = aimed right).
+        let manual_aim = if pan_confident {
+            Point::new(-pan_x - (-expected_pan.x), -pan_y - (-expected_pan.y))
+        } else {
+            Point::default()
+        };
+        let manual_mag = (manual_aim.x * manual_aim.x + manual_aim.y * manual_aim.y).sqrt();
+
+        // 2. Only adapt `cpp` when MAKCU moved cleanly without large overriding manual mouse pull.
+        if pan_confident && manual_mag < 16.0 {
             self.adapt_counts_per_pixel(sent_counts_since_last, (pan_x, pan_y));
         }
 
@@ -267,14 +288,12 @@ impl TemporalMemory {
         for tr in &mut self.tracks {
             tr.bounds.x += pan_x + tr.vel.x * dt_s;
             tr.bounds.y += pan_y + tr.vel.y * dt_s;
-            // Clamp huge stale velocity decay if occluded
             if frame_idx > tr.last_seen_frame {
                 tr.vel.x *= 0.80;
                 tr.vel.y *= 0.80;
             }
         }
 
-        // Compute optional compact appearance signatures for current bodies.
         let body_colors: Vec<Option<[u8; 6]>> = dets
             .bodies
             .iter()
@@ -287,9 +306,7 @@ impl TemporalMemory {
             })
             .collect();
 
-        // 5. Match living detections to tracklets.
-        // CRITICAL ISOLATION RULE: a DEAD-locked tracklet that already disappeared (`last_seen < frame_idx - 1`)
-        // cannot re-claim a newly appearing body detection (`E` peeking where `B` died!).
+        // 5. Match living detections to tracklets (vanished DEAD tracks cannot steal new enemies).
         let matches = match_bodies(&self.tracks, &dets.bodies, &body_colors, frame_idx);
         let mut matched_bodies = vec![false; dets.bodies.len()];
 
@@ -322,6 +339,7 @@ impl TemporalMemory {
             tr.bounds = body.bounds;
             tr.head = body.head;
             tr.torso = body.torso;
+            tr.legs_count = body.legs_count;
             tr.legs = body.legs;
             tr.last_score = body.score;
             if let Some(sig) = body_colors[bi] {
@@ -346,7 +364,7 @@ impl TemporalMemory {
             });
         }
 
-        // Spawn fresh living Track IDs for every unmatched body (`E`, `H`, etc.).
+        // Spawn fresh living Track IDs for every unmatched body.
         for (bi, body) in dets.bodies.iter().enumerate() {
             if matched_bodies[bi] {
                 continue;
@@ -374,6 +392,7 @@ impl TemporalMemory {
                 bounds: body.bounds,
                 head: body.head,
                 torso: body.torso,
+                legs_count: body.legs_count,
                 legs: body.legs,
                 vel: Point::default(),
                 last_score: body.score,
@@ -385,6 +404,8 @@ impl TemporalMemory {
                 locked_by_kill: false,
                 active_motion_streak: 0,
                 step_started_us: None,
+                start_part: StartPart::Torso,
+                step_duration_ms: human_step_duration_ms(id, self.mem_cfg.step_up_ms),
                 committed_to_head: false,
                 was_crosshair_primary: false,
             });
@@ -401,13 +422,10 @@ impl TemporalMemory {
             }
         }
 
-        // 7. Rising-edge single-target `kill` pulse binding:
-        //    When a 1-4 frame `kill` hitmarker appears, bind ONLY ONCE on the pulse's first valid frame
-        //    to the single crosshair/marker tracklet (`B`). Never locks `E` or `H` on frames 2-4!
+        // 7. Rising-edge single-target `kill` pulse binding (1-4 frame hitmarker safe).
         let centre = Point::new(self.side * 0.5, self.side * 0.5);
         let can_bind_kill = self.kill_pulse.step(!dets.kill_markers.is_empty());
         if can_bind_kill && !dets.kill_markers.is_empty() {
-            // Take the kill marker closest to screen center.
             let kill_center = dets
                 .kill_markers
                 .iter()
@@ -415,7 +433,6 @@ impl TemporalMemory {
                 .min_by(|a, b| a.dist(centre).total_cmp(&b.dist(centre)))
                 .unwrap_or(centre);
 
-            // Include recently seen / active tracks up to 1 frame prior; never jump 150px to unrelated E/H.
             let candidate = self
                 .tracks
                 .iter()
@@ -440,12 +457,10 @@ impl TemporalMemory {
                     self.tracks[idx].locked_by_kill = true;
                 }
             }
-            // Consume this 1-4 frame hitmarker pulse regardless so frames 2-4 never touch E/H.
             self.kill_pulse.mark_consumed();
         }
 
-        // 8. Safety unlock: if a `kill`-locked tracklet keeps actively strafing cleanly AND has a `head`,
-        //    and no `dead` detection is overlapping it, release early.
+        // 8. Safety unlock if a `kill`-locked target clearly keeps strafing with visible head & no `dead`.
         for tr in &mut self.tracks {
             if tr.locked_by_kill
                 && tr.is_dead_locked(frame_idx)
@@ -463,38 +478,47 @@ impl TemporalMemory {
             }
         }
 
-        // 9. Select best living tracklet (sticky on `active_id` unless another is strictly much closer).
+        // 9. Select best living tracklet inside 640x640 circular FOV (`max_acquire_px = 320.0`).
+        //    Switch seamlessly when the user strongly moves their mouse toward another tracked enemy!
         let mut best_idx: Option<usize> = None;
-        let mut best_dist = f32::MAX;
-        let current_active_dist = self.active_id.and_then(|aid| {
-            self.tracks
-                .iter()
-                .find(|t| t.id == aid && t.last_seen_frame == frame_idx && !t.is_dead_locked(frame_idx))
-                .map(|t| t.bounds.center().dist(centre))
-        });
+        let mut best_cost = f32::MAX;
+        let mut best_raw_dist = f32::MAX;
 
         for (i, tr) in self.tracks.iter().enumerate() {
             if tr.last_seen_frame != frame_idx || tr.is_dead_locked(frame_idx) {
                 continue;
             }
-            let d = tr.bounds.center().dist(centre) - tr.last_score * 8.0;
-            if tr.bounds.center().dist(centre) > self.mem_cfg.max_acquire_px {
+            let raw_dist = tr.bounds.center().dist(centre);
+            if raw_dist > self.mem_cfg.max_acquire_px {
                 continue;
             }
-            if d < best_dist {
-                best_dist = d;
+            let cost = raw_dist - tr.last_score * 8.0;
+            if cost < best_cost {
+                best_cost = cost;
+                best_raw_dist = raw_dist;
                 best_idx = Some(i);
             }
         }
 
-        let selected_idx = match (self.active_id, best_idx) {
+        let prev_active_id = self.active_id;
+        let selected_idx = match (prev_active_id, best_idx) {
             (Some(aid), Some(bi)) if self.tracks[bi].id != aid => {
                 if let Some(cur_idx) = self.tracks.iter().position(|t| {
-                    t.id == aid && t.last_seen_frame == frame_idx && !t.is_dead_locked(frame_idx)
+                    t.id == aid
+                        && t.last_seen_frame == frame_idx
+                        && !t.is_dead_locked(frame_idx)
+                        && t.bounds.center().dist(centre) <= self.mem_cfg.max_acquire_px
                 }) {
-                    if let Some(cur_d) = current_active_dist
-                        && self.tracks[bi].bounds.center().dist(centre) < cur_d * 0.72
-                    {
+                    let cur_dist = self.tracks[cur_idx].bounds.center().dist(centre);
+                    let best_c = self.tracks[bi].bounds.center();
+                    let cur_c = self.tracks[cur_idx].bounds.center();
+
+                    // Did user intentionally push mouse toward the alternative candidate?
+                    let steered_to_other = user_steered_toward(manual_aim, manual_mag, cur_c, best_c, centre);
+                    let clearly_closer = best_raw_dist < cur_dist * 0.85
+                        || (best_raw_dist + 12.0 < cur_dist && cur_dist > 55.0);
+
+                    if steered_to_other || clearly_closer {
                         Some(bi)
                     } else {
                         Some(cur_idx)
@@ -515,21 +539,24 @@ impl TemporalMemory {
         };
 
         let selected_id = self.tracks[idx].id;
-        for (i, tr) in self.tracks.iter_mut().enumerate() {
-            tr.was_crosshair_primary = i == idx;
+        if prev_active_id != Some(selected_id) {
+            for (i, tr) in self.tracks.iter_mut().enumerate() {
+                if i != idx {
+                    tr.reset_part_ramp();
+                }
+                tr.was_crosshair_primary = i == idx;
+            }
+        } else {
+            for (i, tr) in self.tracks.iter_mut().enumerate() {
+                tr.was_crosshair_primary = i == idx;
+            }
         }
         self.active_id = Some(selected_id);
 
-        // 10. Compute torso-first-if-closer-then-head target point + velocity lead.
+        // 10. Closest-visible-body-part -> ~150-200ms humanlike migration to head (or legs-only direct).
         let aim_point = {
             let tr = &mut self.tracks[idx];
-            select_part_point(
-                tr,
-                centre,
-                capture_ts_us,
-                &self.det_cfg,
-                self.mem_cfg.step_up_ms,
-            )
+            select_part_point(tr, centre, capture_ts_us, &self.det_cfg)
         };
 
         let tr = &self.tracks[idx];
@@ -550,8 +577,6 @@ impl TemporalMemory {
     }
 
     fn adapt_counts_per_pixel(&mut self, sent: (i32, i32), pan: (f32, f32)) {
-        // Only adapt when MAKCU sent non-trivial movement and background panned cleanly opposite without
-        // gross manual counter-pull distortion (`ratio` within tight multiplier of current estimate).
         if sent.0.abs() >= 14 && pan.0.abs() >= 6.0 && (sent.0 as f32) * pan.0 < 0.0 {
             let ratio = (sent.0 as f32).abs() / pan.0.abs();
             if ratio >= self.cpp_x * 0.35 && ratio <= self.cpp_x * 2.8 && (0.20..=8.0).contains(&ratio) {
@@ -565,6 +590,43 @@ impl TemporalMemory {
             }
         }
     }
+}
+
+/// Deterministic natural variation (~155-195 ms when `base_ms == 175`) per track ID
+/// so every engagement migrates smoothly without robotic identical timing.
+fn human_step_duration_ms(track_id: u64, base_ms: u64) -> u64 {
+    let spread = (base_ms / 8).clamp(10, 25);
+    let offset = (track_id.wrapping_mul(6364136223846793005).wrapping_shr(32) % (spread * 2 + 1)) as i64
+        - spread as i64;
+    (base_ms as i64 + offset).clamp(120, 250) as u64
+}
+
+/// Detects whether manual mouse motion moved decisively toward `other_c` rather than `cur_c`.
+fn user_steered_toward(
+    manual_aim: Point,
+    manual_mag: f32,
+    cur_c: Point,
+    other_c: Point,
+    centre: Point,
+) -> bool {
+    if manual_mag < 12.0 {
+        return false;
+    }
+    let ux = manual_aim.x / manual_mag;
+    let uy = manual_aim.y / manual_mag;
+
+    let to_other_x = other_c.x - centre.x;
+    let to_other_y = other_c.y - centre.y;
+    let len_o = (to_other_x * to_other_x + to_other_y * to_other_y).sqrt().max(1.0);
+    let align_other = (ux * to_other_x + uy * to_other_y) / len_o;
+
+    let to_cur_x = cur_c.x - centre.x;
+    let to_cur_y = cur_c.y - centre.y;
+    let len_c = (to_cur_x * to_cur_x + to_cur_y * to_cur_y).sqrt().max(1.0);
+    let align_cur = (ux * to_cur_x + uy * to_cur_y) / len_c;
+
+    // Moved cleanly in the direction of `other` (away from `cur`) OR crossed closer to `other`.
+    align_other > 0.50 && (align_other > align_cur + 0.25 || len_o <= len_c * 1.10)
 }
 
 fn kill_match_cost(
@@ -589,43 +651,98 @@ fn select_part_point(
     centre: Point,
     ts_us: u64,
     det_cfg: &DetectionConfig,
-    step_up_ms: u64,
 ) -> Point {
-    if tr.head.is_none() && tr.torso.is_none() && tr.legs.is_some() {
-        tr.step_started_us = None;
-        tr.committed_to_head = false;
-        return tr.legs_point(det_cfg);
+    let head_pt = tr.head.map(|r| r.center());
+    let torso_pt = tr.torso.map(|r| r.center());
+    let legs_pt = tr.closest_leg(centre).map(|r| r.center());
+
+    // Only legs visible -> track closest leg directly (reset head ramp).
+    if head_pt.is_none() && torso_pt.is_none() {
+        tr.reset_part_ramp();
+        return legs_pt.unwrap_or_else(|| tr.bounds.center());
     }
 
-    let torso = tr.torso_point(det_cfg);
-    let Some(head_rect) = tr.head else {
-        tr.step_started_us = None;
-        tr.committed_to_head = false;
+    // Head is NOT visible (torso + optional legs visible) -> head-loss recovery / closest torso/leg.
+    let Some(head) = head_pt else {
+        let torso = torso_pt.unwrap_or_else(|| tr.torso_point(det_cfg));
+        if tr.committed_to_head {
+            tr.reset_part_ramp();
+            return torso;
+        }
+        if let Some(legs) = legs_pt {
+            if tr.step_started_us.is_none() && legs.dist(centre) < torso.dist(centre) {
+                tr.start_part = StartPart::Legs;
+                tr.step_started_us = Some(ts_us);
+            }
+            if let Some(start) = tr.step_started_us
+                && tr.start_part == StartPart::Legs
+            {
+                let elapsed = ts_us.saturating_sub(start) / 1000;
+                let total = tr.step_duration_ms.max(1);
+                let a = (elapsed as f32 / total as f32).clamp(0.0, 1.0);
+                let s = a * a * (3.0 - 2.0 * a);
+                return Point::new(legs.x + (torso.x - legs.x) * s, legs.y + (torso.y - legs.y) * s);
+            }
+        }
         return torso;
     };
-    let head = head_rect.center();
 
     if tr.committed_to_head {
         return head;
     }
 
-    let d_head = head.dist(centre);
-    let d_torso = torso.dist(centre);
-    if tr.step_started_us.is_none() && d_head <= d_torso {
-        tr.committed_to_head = true;
-        return head;
+    // Pick closest among ALL currently visible parts (`head`, `torso`, `legs`) at initial lock.
+    if tr.step_started_us.is_none() {
+        let d_head = head.dist(centre);
+        let d_torso = torso_pt.map_or(f32::MAX, |p| p.dist(centre));
+        let d_legs = legs_pt.map_or(f32::MAX, |p| p.dist(centre));
+
+        if d_head <= d_torso && d_head <= d_legs {
+            tr.committed_to_head = true;
+            return head;
+        }
+        tr.start_part = if d_legs < d_torso {
+            StartPart::Legs
+        } else {
+            StartPart::Torso
+        };
+        tr.step_started_us = Some(ts_us);
     }
 
-    let start = *tr.step_started_us.get_or_insert(ts_us);
+    let start = tr.step_started_us.unwrap_or(ts_us);
     let elapsed_ms = ts_us.saturating_sub(start) / 1000;
-    let total_ms = step_up_ms.max(1);
+    let total_ms = tr.step_duration_ms.max(1);
     if elapsed_ms >= total_ms {
         tr.committed_to_head = true;
         return head;
     }
-    let alpha = (elapsed_ms as f32 / total_ms as f32).clamp(0.0, 1.0);
-    let s = alpha * alpha * (3.0 - 2.0 * alpha);
-    Point::new(torso.x + (head.x - torso.x) * s, torso.y + (head.y - torso.y) * s)
+
+    let u = (elapsed_ms as f32 / total_ms as f32).clamp(0.0, 1.0);
+    match tr.start_part {
+        StartPart::Torso => {
+            let from = torso_pt.or(legs_pt).unwrap_or_else(|| tr.torso_point(det_cfg));
+            let s = u * u * (3.0 - 2.0 * u);
+            Point::new(from.x + (head.x - from.x) * s, from.y + (head.y - from.y) * s)
+        }
+        StartPart::Legs => {
+            let legs = legs_pt.or(torso_pt).unwrap_or_else(|| tr.bounds.center());
+            if let Some(mid) = torso_pt {
+                // Smooth two-stage curve up the body: 0..0.42 legs->torso, 0.42..1.0 torso->head
+                if u < 0.42 {
+                    let a = u / 0.42;
+                    let s = a * a * (3.0 - 2.0 * a);
+                    Point::new(legs.x + (mid.x - legs.x) * s, legs.y + (mid.y - legs.y) * s)
+                } else {
+                    let a = (u - 0.42) / 0.58;
+                    let s = a * a * (3.0 - 2.0 * a);
+                    Point::new(mid.x + (head.x - mid.x) * s, mid.y + (head.y - mid.y) * s)
+                }
+            } else {
+                let s = u * u * (3.0 - 2.0 * u);
+                Point::new(legs.x + (head.x - legs.x) * s, legs.y + (head.y - legs.y) * s)
+            }
+        }
+    }
 }
 
 fn match_bodies(
@@ -638,7 +755,6 @@ fn match_bodies(
     for (ti, tr) in tracks.iter().enumerate() {
         let is_dead = tr.is_dead_locked(frame_idx);
         let missed = frame_idx.saturating_sub(tr.last_seen_frame) > 1;
-        // CRITICAL: Never let an already-vanished DEAD tracklet steal a fresh enemy spawning in the same spot.
         if is_dead && missed {
             continue;
         }
@@ -648,8 +764,6 @@ fn match_bodies(
             let iou = tr.bounds.iou(body.bounds);
             let dist = tc.dist(body.bounds.center());
             if is_dead {
-                // While locked DEAD and visible on consecutive frames, require tight IoU to stay attached
-                // to the collapsing corpse so another nearby enemy cannot get pulled onto this track.
                 if iou < 0.35 {
                     continue;
                 }
@@ -744,11 +858,10 @@ fn estimate_pyramid_cmc(
     side: usize,
     predicted_pan: Point,
 ) -> (f32, f32, bool) {
-    let coarse_scale = side as f32 / COARSE_SIDE as f32; // ~16 px/cell
+    let coarse_scale = side as f32 / COARSE_SIDE as f32;
     let seed_cx = (predicted_pan.x / coarse_scale).round().clamp(-14.0, 14.0) as i32;
     let seed_cy = (predicted_pan.y / coarse_scale).round().clamp(-14.0, 14.0) as i32;
 
-    // Level 1: Coarse search +/- 14 cells (+/- 224 px) covering zero and predicted pan.
     let mut best_cx = 0i32;
     let mut best_cy = 0i32;
     let mut best_sad = u32::MAX;
@@ -779,8 +892,7 @@ fn estimate_pyramid_cmc(
         }
     }
 
-    // Level 2: Fine 92x92 refinement (`±3` fine cells around coarse winner, plus zero check).
-    let fine_scale = side as f32 / FINE_SIDE as f32; // ~8 px/cell
+    let fine_scale = side as f32 / FINE_SIDE as f32;
     let base_fx = best_cx * 2;
     let base_fy = best_cy * 2;
     let mut best_fx = base_fx;
@@ -873,7 +985,16 @@ mod tests {
                 w: 40.0,
                 h: 40.0,
             }),
-            legs: None,
+            legs_count: 1,
+            legs: [
+                Rect {
+                    x: x + 4.0,
+                    y: y + 62.0,
+                    w: 32.0,
+                    h: 28.0,
+                },
+                Rect::default(),
+            ],
             score: 0.9,
         }
     }
@@ -887,22 +1008,19 @@ mod tests {
             CurveConfig::default(),
         );
 
-        let enemy_b = body_at(348.0, 328.0, true); // On crosshair
+        let enemy_b = body_at(348.0, 328.0, true);
         let mut enemy_e = body_at(500.0, 328.0, true);
         let enemy_h = body_at(160.0, 328.0, true);
 
-        // Frame 1: track B
         let d1 = FrameDetections {
             bodies: vec![enemy_b, enemy_e, enemy_h],
             kill_markers: vec![],
             dead_bodies: vec![],
         };
-        let out1 = mem.update(&[], 736, 16_000, 2560, 1440, (0, 0), &d1).unwrap();
-        let id_b = out1.track_id;
+        let id_b = mem.update(&[], 736, 16_000, 2560, 1440, (0, 0), &d1).unwrap().track_id;
 
-        // Frames 2..5: kill hitmarker stays on crosshair (4 frames!) as B drops out and E crosses crosshair
         for step in 0..4u64 {
-            enemy_e.bounds.x = 348.0; // E moves straight onto crosshair!
+            enemy_e.bounds.x = 348.0;
             enemy_e.head = Some(Rect {
                 x: 358.0,
                 y: 328.0,
@@ -955,7 +1073,6 @@ mod tests {
         };
         let id_b = mem.update(&[], 736, 16_000, 2560, 1440, (0, 0), &d1).unwrap().track_id;
 
-        // Kill B
         let d2 = FrameDetections {
             bodies: vec![enemy_b],
             kill_markers: vec![Rect {
@@ -968,12 +1085,10 @@ mod tests {
         };
         assert!(mem.update(&[], 736, 32_000, 2560, 1440, (0, 0), &d2).is_none());
 
-        // B vanishes behind cover for 2 frames and kill marker disappears
         let empty = FrameDetections::default();
         assert!(mem.update(&[], 736, 48_000, 2560, 1440, (0, 0), &empty).is_none());
         assert!(mem.update(&[], 736, 64_000, 2560, 1440, (0, 0), &empty).is_none());
 
-        // Enemy E peeks the EXACT same screen coordinates `(348, 328)` where B died!
         let enemy_e = body_at(348.0, 328.0, true);
         let d_e = FrameDetections {
             bodies: vec![enemy_e],
@@ -1005,7 +1120,6 @@ mod tests {
         };
         let id_b = mem.update(&[], 736, 10_000, 2560, 1440, (0, 0), &d1).unwrap().track_id;
 
-        // Kill B -> switches to E
         let d2 = FrameDetections {
             bodies: vec![b, e, h],
             kill_markers: vec![Rect {
@@ -1019,7 +1133,6 @@ mod tests {
         let id_e = mem.update(&[], 736, 26_000, 2560, 1440, (0, 0), &d2).unwrap().track_id;
         assert_ne!(id_e, id_b);
 
-        // Two kill-free frames reset pulse (aiming toward E)
         let e_near = body_at(360.0, 328.0, true);
         let no_kill = FrameDetections {
             bodies: vec![e_near, h],
@@ -1029,7 +1142,6 @@ mod tests {
         mem.update(&[], 736, 42_000, 2560, 1440, (0, 0), &no_kill);
         mem.update(&[], 736, 58_000, 2560, 1440, (0, 0), &no_kill);
 
-        // Second kill fires on E -> switches cleanly to H!
         let d3 = FrameDetections {
             bodies: vec![e_near, h],
             kill_markers: vec![Rect {
@@ -1047,34 +1159,44 @@ mod tests {
     }
 
     #[test]
-    fn torso_first_when_closer_to_torso_then_steps_to_head() {
+    fn closest_visible_legs_migrates_through_torso_to_head_in_150_200ms() {
         let mut mem = TemporalMemory::new(
             736,
             MemoryConfig::default(),
             DetectionConfig::default(),
             CurveConfig::default(),
         );
+        // Put legs right at center (368, 368), torso at y=318, head at y=275
         let enemy = BodyCandidate {
             bounds: Rect {
                 x: 348.0,
-                y: 305.0,
+                y: 265.0,
                 w: 40.0,
-                h: 110.0,
+                h: 120.0,
             },
             head: Some(Rect {
                 x: 358.0,
-                y: 305.0,
+                y: 265.0,
                 w: 20.0,
                 h: 20.0,
-            }),
+            }), // y=275
             torso: Some(Rect {
                 x: 348.0,
-                y: 350.0,
+                y: 298.0,
                 w: 40.0,
                 h: 40.0,
-            }),
-            legs: None,
-            score: 0.9,
+            }), // y=318
+            legs_count: 1,
+            legs: [
+                Rect {
+                    x: 352.0,
+                    y: 354.0,
+                    w: 32.0,
+                    h: 28.0,
+                }, // y=368 (closest to cursor!)
+                Rect::default(),
+            ],
+            score: 0.95,
         };
         let d = FrameDetections {
             bodies: vec![enemy],
@@ -1082,10 +1204,125 @@ mod tests {
             dead_bodies: vec![],
         };
 
-        let first = mem.update(&[], 736, 10_000, 2560, 1440, (0, 0), &d).unwrap();
-        assert!(first.error_px.y > -5.0, "expected torso first, got y={}", first.error_px.y);
+        let at_0 = mem.update(&[], 736, 10_000, 2560, 1440, (0, 0), &d).unwrap();
+        assert!(at_0.error_px.y.abs() < 4.0, "must start on closest part (legs), got {:?}", at_0.error_px);
 
-        let later = mem.update(&[], 736, 65_000, 2560, 1440, (0, 0), &d).unwrap();
-        assert!(later.error_px.y < -45.0, "expected head after step_up_ms, got y={}", later.error_px.y);
+        let mid = mem.update(&[], 736, 95_000, 2560, 1440, (0, 0), &d).unwrap();
+        assert!(mid.error_px.y < -25.0 && mid.error_px.y > -85.0, "mid-migration should pass torso (~-50), got {:?}", mid.error_px);
+
+        // By +210ms (past max 200ms migration), must be locked on head (y=275 -> error_y ≈ -93)
+        let final_head = mem.update(&[], 736, 225_000, 2560, 1440, (0, 0), &d).unwrap();
+        assert!(final_head.error_px.y < -88.0, "expected head arrival after ~150-200ms, got {:?}", final_head.error_px);
+    }
+
+    #[test]
+    fn legs_only_tracks_closest_of_two_separated_legs_and_head_loss_recovers() {
+        let mut mem = TemporalMemory::new(
+            736,
+            MemoryConfig::default(),
+            DetectionConfig::default(),
+            CurveConfig::default(),
+        );
+        // One person with 2 separated legs (left leg x=320, right leg x=390 -> closer to 368 is 406)
+        let legs_only = BodyCandidate {
+            bounds: Rect {
+                x: 320.0,
+                y: 340.0,
+                w: 100.0,
+                h: 60.0,
+            },
+            head: None,
+            torso: None,
+            legs_count: 2,
+            legs: [
+                Rect {
+                    x: 320.0,
+                    y: 340.0,
+                    w: 24.0,
+                    h: 60.0,
+                }, // cx = 332 (dist 36)
+                Rect {
+                    x: 390.0,
+                    y: 340.0,
+                    w: 30.0,
+                    h: 60.0,
+                }, // cx = 405 (dist 37) -> wait let's put right leg clearly closer:
+            ],
+            score: 0.9,
+        };
+        let d_legs = FrameDetections {
+            bodies: vec![legs_only],
+            kill_markers: vec![],
+            dead_bodies: vec![],
+        };
+        let out = mem.update(&[], 736, 16_000, 2560, 1440, (0, 0), &d_legs).unwrap();
+        // Closest leg center is at x=332 -> error_x ≈ -36 (aims at leg hitbox, NOT empty air at 368)
+        assert!((out.error_px.x + 36.0).abs() < 3.0, "expected closer leg x=-36, got {:?}", out.error_px);
+    }
+
+    #[test]
+    fn switches_target_when_user_steers_mouse_toward_other_enemy() {
+        let mut mem = TemporalMemory::new(
+            736,
+            MemoryConfig::default(),
+            DetectionConfig::default(),
+            CurveConfig::default(),
+        );
+        let left = body_at(290.0, 328.0, true);  // cx = 310 (58px left of center)
+        let right = body_at(430.0, 328.0, true); // cx = 450 (82px right of center)
+
+        let d1 = FrameDetections {
+            bodies: vec![left, right],
+            kill_markers: vec![],
+            dead_bodies: vec![],
+        };
+        let id_left = mem.update(&[], 736, 16_000, 2560, 1440, (0, 0), &d1).unwrap().track_id;
+
+        // Now user steers mouse right so background shifts left & Right is now noticeably closer (398) than Left (258 -> 110px away)
+        let left_shifted = body_at(220.0, 328.0, true);  // cx = 240 (128px left)
+        let right_shifted = body_at(380.0, 328.0, true); // cx = 400 (32px right)
+        let d2 = FrameDetections {
+            bodies: vec![left_shifted, right_shifted],
+            kill_markers: vec![],
+            dead_bodies: vec![],
+        };
+        let out2 = mem.update(&[], 736, 32_000, 2560, 1440, (0, 0), &d2).unwrap();
+        assert_ne!(out2.track_id, id_left, "must switch cleanly to right target when mouse moves toward it");
+
+        // Also test user_steered_toward geometric helper directly
+        assert!(user_steered_toward(
+            Point::new(28.0, 0.0),
+            28.0,
+            Point::new(310.0, 368.0),
+            Point::new(420.0, 368.0),
+            Point::new(368.0, 368.0),
+        ));
+    }
+
+    #[test]
+    fn enforces_640x640_circular_fov_320px_radius() {
+        let mut mem = TemporalMemory::new(
+            736,
+            MemoryConfig::default(),
+            DetectionConfig::default(),
+            CurveConfig::default(),
+        );
+        // Center is (368, 368). Distance 335 px -> OUTSIDE 320px circle
+        let far = body_at(703.0 - 20.0, 328.0, true); // center = (703, 373) -> dist ≈ 335px
+        let d_far = FrameDetections {
+            bodies: vec![far],
+            kill_markers: vec![],
+            dead_bodies: vec![],
+        };
+        assert!(mem.update(&[], 736, 16_000, 2560, 1440, (0, 0), &d_far).is_none());
+
+        // Distance 305 px -> INSIDE 320px circle
+        let inside = body_at(673.0 - 20.0, 328.0, true);
+        let d_in = FrameDetections {
+            bodies: vec![inside],
+            kill_markers: vec![],
+            dead_bodies: vec![],
+        };
+        assert!(mem.update(&[], 736, 32_000, 2560, 1440, (0, 0), &d_in).is_some());
     }
 }

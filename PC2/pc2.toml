@@ -26,8 +26,8 @@ history_len = 10
 miss_expire_frames = 12
 kill_lock_frames = 12
 dead_lock_frames = 10
-# Torso-first when cursor is closer to torso, transitioning to head smoothly:
-step_up_ms = 45
+# Closest-visible-part -> head migration duration in milliseconds (humanlike ~150-200 ms):
+step_up_ms = 175
 # Maximum target acquisition radius from center crosshair (320 px radius = 640x640 circle):
 max_acquire_px = 320.0
 # Initial counts-per-pixel seed (auto-adapts continuously in X and Y from pan feedback):

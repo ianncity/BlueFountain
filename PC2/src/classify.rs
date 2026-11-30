@@ -32,13 +32,14 @@ pub struct PartDet {
     pub score: f32,
 }
 
-/// Grouped living target figure built from `head`, `torso`, and `legs` detections.
+/// Grouped living target figure built from `head`, `torso`, and up to 2 `legs` detections.
 #[derive(Clone, Copy, Debug)]
 pub struct BodyCandidate {
     pub bounds: Rect,
     pub head: Option<Rect>,
     pub torso: Option<Rect>,
-    pub legs: Option<Rect>,
+    pub legs_count: u8,
+    pub legs: [Rect; 2],
     pub score: f32,
 }
 
@@ -286,13 +287,18 @@ fn suppress_overlaps(parts: &mut [PartDet]) -> usize {
     kept
 }
 
-/// Connects vertically/laterally aligned `head`, `torso`, and `legs` boxes into figure candidates.
+/// Connects aligned `head`, `torso`, and up to 2 `legs` boxes into distinct figure candidates.
+/// Enforces strict human anatomy constraints: each figure may contain at most 1 head and 1 torso,
+/// while allowing 2 separated leg boxes (e.g. wide stance) to belong to the same person.
 pub fn group_parts(parts: &[PartDet]) -> Vec<BodyCandidate> {
     let n = parts.len();
     if n == 0 {
         return Vec::new();
     }
     let mut parent: Vec<usize> = (0..n).collect();
+    let mut comp_heads: Vec<u8> = parts.iter().map(|p| u8::from(p.kind == HEAD)).collect();
+    let mut comp_torsos: Vec<u8> = parts.iter().map(|p| u8::from(p.kind == TORSO)).collect();
+    let mut comp_legs: Vec<u8> = parts.iter().map(|p| u8::from(p.kind == LEGS)).collect();
 
     fn find(parent: &mut [usize], mut i: usize) -> usize {
         while parent[i] != i {
@@ -301,20 +307,35 @@ pub fn group_parts(parts: &[PartDet]) -> Vec<BodyCandidate> {
         }
         i
     }
-    fn unite(parent: &mut [usize], a: usize, b: usize) {
-        let ra = find(parent, a);
-        let rb = find(parent, b);
-        if ra != rb {
-            parent[rb] = ra;
-        }
-    }
 
+    // Sort candidate merge pairs by alignment quality so tightest body matches merge first.
+    let mut pairs: Vec<(f32, usize, usize)> = Vec::new();
     for i in 0..n {
         for j in (i + 1)..n {
-            if parts[i].kind != parts[j].kind && parts_belong_together(parts[i], parts[j]) {
-                unite(&mut parent, i, j);
+            if let Some(score) = pair_affinity(parts[i], parts[j]) {
+                pairs.push((score, i, j));
             }
         }
+    }
+    pairs.sort_unstable_by(|a, b| b.0.total_cmp(&a.0));
+
+    for (_, i, j) in pairs {
+        let ra = find(&mut parent, i);
+        let rb = find(&mut parent, j);
+        if ra == rb {
+            continue;
+        }
+        // Strictly enforce <= 1 head, <= 1 torso, and <= 2 legs per person.
+        if comp_heads[ra] + comp_heads[rb] > 1
+            || comp_torsos[ra] + comp_torsos[rb] > 1
+            || comp_legs[ra] + comp_legs[rb] > 2
+        {
+            continue;
+        }
+        parent[rb] = ra;
+        comp_heads[ra] += comp_heads[rb];
+        comp_torsos[ra] += comp_torsos[rb];
+        comp_legs[ra] += comp_legs[rb];
     }
 
     let mut order: Vec<usize> = (0..n).collect();
@@ -327,7 +348,9 @@ pub fn group_parts(parts: &[PartDet]) -> Vec<BodyCandidate> {
         let mut j = i;
         let mut head: Option<(f32, Rect)> = None;
         let mut torso: Option<(f32, Rect)> = None;
-        let mut legs: Option<(f32, Rect)> = None;
+        let mut legs_arr = [Rect::default(); 2];
+        let mut legs_scores = [0.0f32; 2];
+        let mut legs_count = 0u8;
         let mut best_score = 0.0f32;
         let mut bounds: Option<Rect> = None;
 
@@ -337,7 +360,16 @@ pub fn group_parts(parts: &[PartDet]) -> Vec<BodyCandidate> {
             match p.kind {
                 HEAD => keep_best(&mut head, p),
                 TORSO => keep_best(&mut torso, p),
-                LEGS => keep_best(&mut legs, p),
+                LEGS => {
+                    if (legs_count as usize) < 2 {
+                        legs_arr[legs_count as usize] = p.box_;
+                        legs_scores[legs_count as usize] = p.score;
+                        legs_count += 1;
+                    } else if p.score > legs_scores[1] {
+                        legs_arr[1] = p.box_;
+                        legs_scores[1] = p.score;
+                    }
+                }
                 _ => {}
             }
             bounds = Some(match bounds {
@@ -352,7 +384,8 @@ pub fn group_parts(parts: &[PartDet]) -> Vec<BodyCandidate> {
                 bounds: b,
                 head: head.map(|(_, r)| r),
                 torso: torso.map(|(_, r)| r),
-                legs: legs.map(|(_, r)| r),
+                legs_count,
+                legs: legs_arr,
                 score: best_score,
             });
         }
@@ -368,34 +401,67 @@ fn keep_best(slot: &mut Option<(f32, Rect)>, p: PartDet) {
     }
 }
 
-fn parts_belong_together(a: PartDet, b: PartDet) -> bool {
+/// Returns affinity score if two detections plausibly belong to the same person.
+fn pair_affinity(a: PartDet, b: PartDet) -> Option<f32> {
+    if a.kind == LEGS && b.kind == LEGS {
+        return leg_pair_affinity(a.box_, b.box_);
+    }
+    if a.kind == b.kind {
+        return None;
+    }
+
     let (upper, lower) = if a.kind < b.kind { (a, b) } else { (b, a) };
     let u = upper.box_;
     let l = lower.box_;
 
-    // Vertical order: upper part's center sits above (or nearly level with) lower part's center.
     let uc = u.center();
     let lc = l.center();
     if uc.y > lc.y + u.h * 0.25 {
-        return false;
+        return None;
     }
 
-    // Horizontal alignment: significant X overlap or close horizontal centers relative to torso/body width.
     let ox = (u.x + u.w).min(l.x + l.w) - u.x.max(l.x);
     let min_w = u.w.min(l.w).max(1.0);
-    let horiz_aligned = ox >= min_w * 0.20 || (uc.x - lc.x).abs() <= u.w.max(l.w) * 0.65;
+    let max_w = u.w.max(l.w).max(1.0);
+    let dx = (uc.x - lc.x).abs();
+    let horiz_aligned = ox >= min_w * 0.15 || dx <= max_w * 0.85;
     if !horiz_aligned {
-        return false;
+        return None;
     }
 
-    // Vertical gap: parts touch or sit within a reasonable body span (e.g. head-to-legs gap if torso occluded).
     let gap = l.y - (u.y + u.h);
     let max_gap = if upper.kind == HEAD && lower.kind == LEGS {
         u.h.max(l.h) * 2.2
     } else {
         u.h.max(l.h) * 0.65
     };
-    gap >= -(u.h.min(l.h) * 0.5) && gap <= max_gap
+    if gap < -(u.h.min(l.h) * 0.5) || gap > max_gap {
+        return None;
+    }
+
+    let align_score = 1.0 - (dx / (max_w * 1.2)).min(1.0);
+    Some(align_score + (a.score + b.score) * 0.25)
+}
+
+/// Groups two side-by-side leg boxes belonging to a wide-stance single operator.
+fn leg_pair_affinity(a: Rect, b: Rect) -> Option<f32> {
+    let ac = a.center();
+    let bc = b.center();
+    let avg_h = ((a.h + b.h) * 0.5).max(8.0);
+    let avg_w = ((a.w + b.w) * 0.5).max(6.0);
+    // Legs of one person sit at roughly the same vertical band and reasonably close horizontally.
+    if (ac.y - bc.y).abs() > avg_h * 0.45 {
+        return None;
+    }
+    let gap_x = (a.x.max(b.x) - (a.x + a.w).min(b.x + b.w)).max(0.0);
+    if gap_x > avg_w * 1.6 {
+        return None;
+    }
+    let h_ratio = a.h.min(b.h) / a.h.max(b.h).max(1.0);
+    if h_ratio < 0.55 {
+        return None;
+    }
+    Some(0.6 - (gap_x / (avg_w * 2.0)).min(0.5))
 }
 
 #[cfg(test)]
@@ -429,9 +495,42 @@ mod tests {
         assert_eq!(res.bodies.len(), 1);
         assert!(res.bodies[0].head.is_some());
         assert!(res.bodies[0].torso.is_some());
-        assert!(res.bodies[0].legs.is_some());
+        assert_eq!(res.bodies[0].legs_count, 1);
         assert_eq!(res.kill_markers.len(), 1);
         assert_eq!(res.dead_bodies.len(), 1);
+    }
+
+    #[test]
+    fn merges_two_separated_legs_into_one_person_and_never_merges_two_heads() {
+        let mut parts = vec![
+            // Operator 1: 1 head, 1 torso, 2 separated leg boxes
+            part(HEAD, 200.0, 150.0, 20.0, 20.0, 0.90),
+            part(TORSO, 190.0, 172.0, 40.0, 50.0, 0.92),
+            part(LEGS, 182.0, 224.0, 20.0, 55.0, 0.84),
+            part(LEGS, 218.0, 224.0, 20.0, 55.0, 0.81),
+            // Operator 2 standing very close next to Operator 1 (shoulders near)
+            part(HEAD, 242.0, 152.0, 20.0, 20.0, 0.89),
+            part(TORSO, 232.0, 174.0, 38.0, 50.0, 0.88),
+        ];
+
+        let res = postprocess(&mut parts);
+        assert_eq!(res.bodies.len(), 2, "must keep 2 distinct heads/people separate");
+        let op1 = res.bodies.iter().find(|b| b.legs_count == 2).expect("op1 keeps both leg boxes");
+        assert!(op1.head.is_some());
+        assert!(op1.torso.is_some());
+    }
+
+    #[test]
+    fn groups_two_legs_only_without_torso_into_single_body() {
+        let mut parts = vec![
+            part(LEGS, 320.0, 400.0, 22.0, 60.0, 0.82),
+            part(LEGS, 355.0, 402.0, 22.0, 60.0, 0.79),
+        ];
+        let res = postprocess(&mut parts);
+        assert_eq!(res.bodies.len(), 1);
+        assert_eq!(res.bodies[0].legs_count, 2);
+        assert!(res.bodies[0].head.is_none());
+        assert!(res.bodies[0].torso.is_none());
     }
 
     #[test]

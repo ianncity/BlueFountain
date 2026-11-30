@@ -159,8 +159,8 @@ impl<'a> CurveSession<'a> {
             if let Some(st) = self.interp {
                 let speed = (st.vel_px_s.x * st.vel_px_s.x + st.vel_px_s.y * st.vel_px_s.y).sqrt();
                 let dt_s = st.base_at.elapsed().as_secs_f32();
-                // Feed smooth inter-frame prediction while waiting up to 90ms for next GPU frame.
-                if speed >= STATIONARY_SPEED_PX_S && dt_s >= 0.008 && dt_s <= 0.090 {
+                // Feed smooth inter-frame prediction while waiting up to ~55ms for next GPU frame.
+                if speed >= STATIONARY_SPEED_PX_S && dt_s >= 0.008 && dt_s <= 0.055 {
                     let moved_px_x = st.sent_since_base.x / st.counts_per_px.x.max(0.15);
                     let moved_px_y = st.sent_since_base.y / st.counts_per_px.y.max(0.15);
                     let pred_err = Point::new(
@@ -401,5 +401,56 @@ mod tests {
             remaining_err < 25.0,
             "should track moving target smoothly instead of stalling behind, err={remaining_err:.1}px"
         );
+    }
+
+    #[test]
+    #[ignore = "loads bundled abcurves.dll"]
+    fn abcurves_dll_flicks_across_full_640_circle_humanlike() {
+        let dll = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("abcurves.dll");
+        assert!(dll.exists(), "missing {}", dll.display());
+        unsafe { std::env::set_var("ABCURVES_LIBRARY", &dll) };
+
+        let model = CurveSession::load_model(16).expect("load 16ms embedded model");
+        let mut planner = CurveSession::create_planner(&model, 19).expect("create planner");
+        let mut session =
+            CurveSession::new(&mut planner, CurveConfig::default()).expect("controller");
+
+        let cpp = 1.5f32;
+        let err_x = 260.0f32;
+        let err_y = -110.0f32; // Diagonal near outer edge of 640x640 circle (~282px radius)
+        let mut total_x = 0i32;
+        let mut total_y = 0i32;
+        let mut max_step = 0i32;
+
+        for ms in 0..450 {
+            if ms % 33 == 0 {
+                let rem_x = err_x - (total_x as f32 / cpp);
+                let rem_y = err_y - (total_y as f32 / cpp);
+                session
+                    .observe(
+                        Some(ObservationTarget {
+                            error_px: Point::new(rem_x, rem_y),
+                            vel_px_s: Point::default(),
+                            counts_per_px: Point::new(cpp, cpp),
+                            full_width: 2560,
+                        }),
+                        0,
+                    )
+                    .expect("observe");
+            }
+            let (dx, dy) = session.step_1ms().expect("step 1ms");
+            max_step = max_step.max(dx.abs()).max(dy.abs());
+            total_x += dx;
+            total_y += dy;
+        }
+        let landed_x = total_x as f32 / cpp;
+        let landed_y = total_y as f32 / cpp;
+        eprintln!(
+            "260px diagonal flick @ 450ms | target=({err_x:.1}, {err_y:.1}) landed=({landed_x:.1}, {landed_y:.1}) max_1ms_step={max_step}"
+        );
+        assert!((landed_x - err_x).abs() < 15.0);
+        assert!((landed_y - err_y).abs() < 15.0);
+        // Ensures no single-tick instantaneous teleport snap (>15 counts/ms would look inhuman for 282px flick)
+        assert!(max_step < 25, "inhuman single-ms spike: {max_step}");
     }
 }

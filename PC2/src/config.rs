@@ -114,7 +114,7 @@ impl Default for MemoryConfig {
             miss_expire_frames: 12,
             kill_lock_frames: 12,
             dead_lock_frames: 10,
-            step_up_ms: 45,
+            step_up_ms: 175,
             max_acquire_px: 320.0,
             init_counts_per_px: 1.15,
         }
