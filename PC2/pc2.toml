@@ -6,8 +6,8 @@ side = 736
 [conditioning]
 # PC2-only RAM image conditioning applied before DirectML inference:
 sharpen = 0.25          # Contrast Adaptive Sharpening (matches process.ps1 cas=0.25)
-contrast = 1.08         # Subtle local/global contrast boost (1.0 = neutral)
-saturation = 1.12       # Subtle saturation boost (1.0 = neutral)
+contrast = 1.15         # Moderate local/global contrast boost (1.0 = neutral)
+saturation = 1.22       # Moderate saturation boost (1.0 = neutral)
 
 [detection]
 model_path = "model/detector.onnx"

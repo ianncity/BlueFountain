@@ -86,8 +86,8 @@ impl Default for ConditioningConfig {
     fn default() -> Self {
         Self {
             sharpen: 0.25,
-            contrast: 1.08,
-            saturation: 1.12,
+            contrast: 1.15,
+            saturation: 1.22,
         }
     }
 }
