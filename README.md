@@ -17,7 +17,7 @@ Dual-PC real-time vision, per-tracklet temporal memory, ABCurves motion planning
 ## Quick Setup
 
 ### 1. PC1 (Game PC)
-Build with `cargo build --release` in `PC1/` and run `pc1_sender.exe`. By default (`pc2_addr = "auto"` in `PC1/pc1.toml`), PC1 automatically discovers PC2 on the LAN over UDP port `29736` (zero IP config needed).
+Build with `cargo build --release` in `PC1/` and run `pc1_sender.exe`. By default (`pc2_addr = "auto"` in `PC1/pc1.toml`), PC1 automatically discovers PC2 on the LAN over UDP port `29736` (zero IP config needed). Run the game in **Borderless Windowed** mode (DWM flip-model) for lowest-latency DXGI Desktop Duplication capture without `DXGI_ERROR_ACCESS_LOST` or black frames on focus transitions.
 
 ### 2. PC2 (Windows 10 Laptop)
 Ensure Windows stays active when the lid is closed (one-time power config):

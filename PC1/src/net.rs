@@ -1,24 +1,27 @@
-//! MTU-safe UDP chunked frame sender + automatic LAN discovery (`BFD1?`/`BFD1!`).
+//! MTU-safe UDP chunked frame sender with XOR parity FEC, micro-pacing, and LAN auto-discovery.
 
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-/// Wire magic identifying BlueFountain v1 frame chunks (`"BF01"`).
-pub const MAGIC: [u8; 4] = *b"BF01";
+/// Wire magic identifying BlueFountain v2 frame/FEC chunks (`"BF02"`).
+pub const MAGIC: [u8; 4] = *b"BF02";
 /// Discovery probe / reply markers.
 pub const DISCOVER_QUERY: &[u8] = b"BFD1?";
 pub const DISCOVER_REPLY: &[u8] = b"BFD1!";
 pub const DISCOVER_MULTICAST: Ipv4Addr = Ipv4Addr::new(239, 255, 77, 88);
 
 /// Fixed binary header size per UDP datagram.
-pub const HEADER_BYTES: usize = 32;
-/// Maximum UDP datagram payload size (conservative IPv4 Ethernet MTU safety).
+pub const HEADER_BYTES: usize = 36;
+/// Maximum UDP datagram size (conservative Ethernet IPv4 MTU safety).
 pub const MAX_DATAGRAM_BYTES: usize = 1400;
-/// Maximum frame bytes carried per UDP chunk.
+/// Data bytes carried per UDP chunk.
 pub const CHUNK_DATA_BYTES: usize = MAX_DATAGRAM_BYTES - HEADER_BYTES;
-/// Flag bit indicating LZ4 size-prepended compression.
-pub const FLAG_LZ4: u16 = 1;
+/// Number of data chunks protected by each XOR parity packet (16 -> ~6% overhead).
+pub const FEC_GROUP_SIZE: usize = 16;
+
+pub const FLAG_LZ4: u16 = 1 << 0;
+pub const FLAG_FEC_PARITY: u16 = 1 << 1;
 
 /// Metadata accompanying a captured frame.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -30,12 +33,13 @@ pub struct FrameMeta {
     pub side: u16,
 }
 
-/// Sends compressed RGB frames over UDP without per-frame heap allocations.
+/// Sends compressed RGB frames over UDP with XOR FEC and TX micro-pacing (zero per-frame allocs).
 pub struct UdpFrameSender {
     socket: UdpSocket,
     target_addr: SocketAddr,
     compressed: Vec<u8>,
     packet: Vec<u8>,
+    parity: Vec<u8>,
 }
 
 impl UdpFrameSender {
@@ -49,6 +53,7 @@ impl UdpFrameSender {
             target_addr: pc2_addr,
             compressed: Vec::with_capacity(cap),
             packet: Vec::with_capacity(MAX_DATAGRAM_BYTES),
+            parity: vec![0u8; CHUNK_DATA_BYTES],
         })
     }
 
@@ -56,9 +61,11 @@ impl UdpFrameSender {
         self.target_addr
     }
 
-    /// Compresses `rgb` in RAM and transmits it as MTU-safe UDP chunks.
+    /// Compresses `rgb` in RAM and transmits data chunks + 1 XOR parity packet per 16-chunk block.
     pub fn send_frame(&mut self, meta: FrameMeta, rgb: &[u8]) -> io::Result<usize> {
         let payload = encode_lz4(rgb, &mut self.compressed);
+        let total_len = u32::try_from(payload.len())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "frame too large"))?;
         let total_chunks = payload.len().div_ceil(CHUNK_DATA_BYTES).max(1);
         let Ok(total_u16) = u16::try_from(total_chunks) else {
             return Err(io::Error::new(
@@ -68,11 +75,57 @@ impl UdpFrameSender {
         };
 
         let mut sent_bytes = 0usize;
+        let mut block_count = 0u16;
+        let mut idx_in_block = 0usize;
+        self.parity.fill(0);
+
         for (idx, chunk) in payload.chunks(CHUNK_DATA_BYTES).enumerate() {
-            write_chunk(meta, idx as u16, total_u16, FLAG_LZ4, chunk, &mut self.packet);
+            write_chunk(
+                meta,
+                total_len,
+                idx as u16,
+                total_u16,
+                FLAG_LZ4,
+                chunk,
+                &mut self.packet,
+            );
             sent_bytes += self.socket.send(&self.packet)?;
+
+            for (p, &b) in self.parity.iter_mut().zip(chunk.iter()) {
+                *p ^= b;
+            }
+            idx_in_block += 1;
+
+            if idx_in_block == FEC_GROUP_SIZE || idx + 1 == total_chunks {
+                let parity_idx = total_u16 + block_count;
+                write_chunk(
+                    meta,
+                    total_len,
+                    parity_idx,
+                    total_u16,
+                    FLAG_LZ4 | FLAG_FEC_PARITY,
+                    &self.parity,
+                    &mut self.packet,
+                );
+                sent_bytes += self.socket.send(&self.packet)?;
+                block_count += 1;
+                idx_in_block = 0;
+                self.parity.fill(0);
+
+                // Tiny 3us pause between blocks avoids overflowing Wi-Fi / consumer switch TX queues.
+                pace_micros(3);
+            }
         }
         Ok(sent_bytes)
+    }
+}
+
+#[inline]
+fn pace_micros(us: u64) {
+    let start = Instant::now();
+    let dur = Duration::from_micros(us);
+    while start.elapsed() < dur {
+        std::hint::spin_loop();
     }
 }
 
@@ -114,6 +167,7 @@ pub fn encode_lz4<'a>(rgb: &[u8], scratch: &'a mut Vec<u8>) -> &'a [u8] {
 /// Serializes one UDP datagram header + chunk slice into `out`.
 pub fn write_chunk(
     meta: FrameMeta,
+    total_payload_len: u32,
     chunk_idx: u16,
     total_chunks: u16,
     flags: u16,
@@ -130,6 +184,7 @@ pub fn write_chunk(
     out.extend_from_slice(&chunk_idx.to_le_bytes());
     out.extend_from_slice(&total_chunks.to_le_bytes());
     out.extend_from_slice(&flags.to_le_bytes());
+    out.extend_from_slice(&total_payload_len.to_le_bytes());
     out.extend_from_slice(chunk);
 }
 
@@ -151,7 +206,7 @@ mod tests {
         let compressed = encode_lz4(&raw, &mut scratch);
         let first_chunk = &compressed[..compressed.len().min(CHUNK_DATA_BYTES)];
         let mut pkt = Vec::new();
-        write_chunk(meta, 0, 1, FLAG_LZ4, first_chunk, &mut pkt);
+        write_chunk(meta, compressed.len() as u32, 0, 1, FLAG_LZ4, first_chunk, &mut pkt);
 
         assert_eq!(&pkt[..4], &MAGIC);
         assert_eq!(pkt.len(), HEADER_BYTES + first_chunk.len());
@@ -160,6 +215,10 @@ mod tests {
         assert_eq!(u16::from_le_bytes(pkt[20..22].try_into().unwrap()), 2560);
         assert_eq!(u16::from_le_bytes(pkt[22..24].try_into().unwrap()), 1440);
         assert_eq!(u16::from_le_bytes(pkt[24..26].try_into().unwrap()), 736);
+        assert_eq!(
+            u32::from_le_bytes(pkt[32..36].try_into().unwrap()),
+            compressed.len() as u32
+        );
     }
 
     #[test]

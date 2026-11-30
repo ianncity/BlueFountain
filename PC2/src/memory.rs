@@ -44,6 +44,64 @@ struct TrackObs {
     bounds: Rect,
 }
 
+/// 2D One-Euro adaptive low-pass filter eliminating +/-2-5px YOLO quantization flicker
+/// when holding on target while preserving zero-lag responsiveness during fast pans/flicks.
+#[derive(Clone, Copy, Debug, Default)]
+struct OneEuroFilter {
+    initialized: bool,
+    x: f32,
+    y: f32,
+    dx: f32,
+    dy: f32,
+}
+
+impl OneEuroFilter {
+    fn shift(&mut self, pan_x: f32, pan_y: f32) {
+        if self.initialized {
+            self.x += pan_x;
+            self.y += pan_y;
+        }
+    }
+
+    fn reset(&mut self) {
+        self.initialized = false;
+        self.dx = 0.0;
+        self.dy = 0.0;
+    }
+
+    fn filter(&mut self, raw: Point, dt_s: f32) -> Point {
+        if !self.initialized || dt_s <= 0.0 {
+            self.initialized = true;
+            self.x = raw.x;
+            self.y = raw.y;
+            self.dx = 0.0;
+            self.dy = 0.0;
+            return raw;
+        }
+
+        const TWO_PI: f32 = std::f32::consts::TAU;
+        let alpha_d = smoothing_alpha(dt_s, 10.0, TWO_PI);
+        let raw_dx = (raw.x - self.x) / dt_s;
+        let raw_dy = (raw.y - self.y) / dt_s;
+        self.dx += alpha_d * (raw_dx - self.dx);
+        self.dy += alpha_d * (raw_dy - self.dy);
+
+        let speed = (self.dx * self.dx + self.dy * self.dy).sqrt();
+        // Low cutoff when stationary (suppresses +/-3px box flicker), opens quickly on motion.
+        let cutoff = 6.5 + 0.08 * speed;
+        let alpha = smoothing_alpha(dt_s, cutoff, TWO_PI);
+        self.x += alpha * (raw.x - self.x);
+        self.y += alpha * (raw.y - self.y);
+        Point::new(self.x, self.y)
+    }
+}
+
+#[inline]
+fn smoothing_alpha(dt: f32, cutoff_hz: f32, two_pi: f32) -> f32 {
+    let tau = 1.0 / (two_pi * cutoff_hz.max(0.1));
+    dt / (dt + tau)
+}
+
 #[derive(Clone, Debug)]
 struct Tracklet {
     id: u64,
@@ -66,6 +124,7 @@ struct Tracklet {
     step_duration_ms: u64,
     committed_to_head: bool,
     was_crosshair_primary: bool,
+    aim_filter: OneEuroFilter,
 }
 
 impl Tracklet {
@@ -77,6 +136,7 @@ impl Tracklet {
     fn reset_part_ramp(&mut self) {
         self.step_started_us = None;
         self.committed_to_head = false;
+        self.aim_filter.reset();
     }
 
     fn closest_leg(&self, reference: Point) -> Option<Rect> {
@@ -212,8 +272,9 @@ impl TemporalMemory {
         self.active_id = None;
     }
 
-    /// Processes a detected frame using capture timestamp `capture_ts_us` and MAKCU deltas,
-    /// isolating killed targets (`B`) while keeping all other targets (`E`, `H`, ...) active.
+    /// Processes a detected frame using capture timestamp `capture_ts_us`, MAKCU deltas,
+    /// and trigger state `is_firing`, isolating killed targets (`B`) from `E`/`H`.
+    #[allow(clippy::too_many_arguments)]
     pub fn update(
         &mut self,
         rgb: &[u8],
@@ -222,6 +283,7 @@ impl TemporalMemory {
         full_width: u16,
         _full_height: u16,
         sent_counts_since_last: (i32, i32),
+        is_firing: bool,
         dets: &FrameDetections,
     ) -> Option<AimOutput> {
         self.frame_idx += 1;
@@ -274,8 +336,8 @@ impl TemporalMemory {
         };
         let manual_mag = (manual_aim.x * manual_aim.x + manual_aim.y * manual_aim.y).sqrt();
 
-        // 2. Only adapt `cpp` when MAKCU moved cleanly without large overriding manual mouse pull.
-        if pan_confident && manual_mag < 16.0 {
+        // 2. Freeze adaptive calibration while firing (recoil shake) or during large manual flicks.
+        if pan_confident && !is_firing && manual_mag < 16.0 {
             self.adapt_counts_per_pixel(sent_counts_since_last, (pan_x, pan_y));
         }
 
@@ -284,10 +346,11 @@ impl TemporalMemory {
         self.tracks
             .retain(|t| frame_idx.saturating_sub(t.last_seen_frame) <= expire);
 
-        // 4. Shift surviving tracklets into current frame coordinates via CMC + velocity.
+        // 4. Shift surviving tracklets + filters into current frame coordinates via CMC + velocity.
         for tr in &mut self.tracks {
             tr.bounds.x += pan_x + tr.vel.x * dt_s;
             tr.bounds.y += pan_y + tr.vel.y * dt_s;
+            tr.aim_filter.shift(pan_x, pan_y);
             if frame_idx > tr.last_seen_frame {
                 tr.vel.x *= 0.80;
                 tr.vel.y *= 0.80;
@@ -333,9 +396,19 @@ impl TemporalMemory {
                 Point::default()
             };
 
-            let alpha = 0.35f32;
-            tr.vel.x = tr.vel.x * (1.0 - alpha) + world_vel.x * alpha;
-            tr.vel.y = tr.vel.y * (1.0 - alpha) + world_vel.y * alpha;
+            // Dampen velocity immediately on rapid counter-strafe reversals to avoid prediction overshoot.
+            if world_vel.x * tr.vel.x < -3000.0 {
+                tr.vel.x = world_vel.x * 0.35;
+            } else {
+                let alpha = 0.35f32;
+                tr.vel.x = tr.vel.x * (1.0 - alpha) + world_vel.x * alpha;
+            }
+            if world_vel.y * tr.vel.y < -3000.0 {
+                tr.vel.y = world_vel.y * 0.35;
+            } else {
+                let alpha = 0.35f32;
+                tr.vel.y = tr.vel.y * (1.0 - alpha) + world_vel.y * alpha;
+            }
             tr.bounds = body.bounds;
             tr.head = body.head;
             tr.torso = body.torso;
@@ -408,6 +481,7 @@ impl TemporalMemory {
                 step_duration_ms: human_step_duration_ms(id, self.mem_cfg.step_up_ms),
                 committed_to_head: false,
                 was_crosshair_primary: false,
+                aim_filter: OneEuroFilter::default(),
             });
         }
 
@@ -512,8 +586,10 @@ impl TemporalMemory {
                     let cur_dist = self.tracks[cur_idx].bounds.center().dist(centre);
                     let cur_c = self.tracks[cur_idx].bounds.center();
 
-                    // Check if user moved noticeably away from current target toward ANY living candidate.
-                    let steered_idx = if manual_mag >= 22.0 {
+                    // While spraying (`is_firing`), require stronger lateral switch intent so vertical recoil
+                    // control doesn't accidentally dump off target.
+                    let switch_thresh = if is_firing { 40.0 } else { 22.0 };
+                    let steered_idx = if manual_mag >= switch_thresh {
                         self.tracks
                             .iter()
                             .enumerate()
@@ -572,10 +648,11 @@ impl TemporalMemory {
         }
         self.active_id = Some(selected_id);
 
-        // 10. Closest-visible-body-part -> ~150-200ms humanlike migration to head (or legs-only direct).
+        // 10. Closest-visible-body-part -> ~150-200ms humanlike migration to head (One-Euro smoothed).
         let aim_point = {
             let tr = &mut self.tracks[idx];
-            select_part_point(tr, centre, capture_ts_us, &self.det_cfg)
+            let raw_pt = select_part_point(tr, centre, capture_ts_us, &self.det_cfg);
+            tr.aim_filter.filter(raw_pt, dt_s)
         };
 
         let tr = &self.tracks[idx];
@@ -1036,7 +1113,7 @@ mod tests {
             kill_markers: vec![],
             dead_bodies: vec![],
         };
-        let id_b = mem.update(&[], 736, 16_000, 2560, 1440, (0, 0), &d1).unwrap().track_id;
+        let id_b = mem.update(&[], 736, 16_000, 2560, 1440, (0, 0), false, &d1).unwrap().track_id;
 
         for step in 0..4u64 {
             enemy_e.bounds.x = 348.0;
@@ -1069,7 +1146,7 @@ mod tests {
                 dead_bodies: vec![],
             };
             let out = mem
-                .update(&[], 736, 32_000 + step * 16_000, 2560, 1440, (0, 0), &d_k)
+                .update(&[], 736, 32_000 + step * 16_000, 2560, 1440, (0, 0), false, &d_k)
                 .expect("E and H must remain targetable during B's 4-frame kill pulse");
             assert_ne!(out.track_id, id_b, "B must stay locked");
         }
@@ -1090,7 +1167,7 @@ mod tests {
             kill_markers: vec![],
             dead_bodies: vec![],
         };
-        let id_b = mem.update(&[], 736, 16_000, 2560, 1440, (0, 0), &d1).unwrap().track_id;
+        let id_b = mem.update(&[], 736, 16_000, 2560, 1440, (0, 0), false, &d1).unwrap().track_id;
 
         let d2 = FrameDetections {
             bodies: vec![enemy_b],
@@ -1102,11 +1179,11 @@ mod tests {
             }],
             dead_bodies: vec![],
         };
-        assert!(mem.update(&[], 736, 32_000, 2560, 1440, (0, 0), &d2).is_none());
+        assert!(mem.update(&[], 736, 32_000, 2560, 1440, (0, 0), false, &d2).is_none());
 
         let empty = FrameDetections::default();
-        assert!(mem.update(&[], 736, 48_000, 2560, 1440, (0, 0), &empty).is_none());
-        assert!(mem.update(&[], 736, 64_000, 2560, 1440, (0, 0), &empty).is_none());
+        assert!(mem.update(&[], 736, 48_000, 2560, 1440, (0, 0), false, &empty).is_none());
+        assert!(mem.update(&[], 736, 64_000, 2560, 1440, (0, 0), false, &empty).is_none());
 
         let enemy_e = body_at(348.0, 328.0, true);
         let d_e = FrameDetections {
@@ -1115,7 +1192,7 @@ mod tests {
             dead_bodies: vec![],
         };
         let out_e = mem
-            .update(&[], 736, 80_000, 2560, 1440, (0, 0), &d_e)
+            .update(&[], 736, 80_000, 2560, 1440, (0, 0), false, &d_e)
             .expect("new enemy E peeking same angle must NOT be poisoned by dead B");
         assert_ne!(out_e.track_id, id_b);
     }
@@ -1137,7 +1214,7 @@ mod tests {
             kill_markers: vec![],
             dead_bodies: vec![],
         };
-        let id_b = mem.update(&[], 736, 10_000, 2560, 1440, (0, 0), &d1).unwrap().track_id;
+        let id_b = mem.update(&[], 736, 10_000, 2560, 1440, (0, 0), false, &d1).unwrap().track_id;
 
         let d2 = FrameDetections {
             bodies: vec![b, e, h],
@@ -1149,7 +1226,7 @@ mod tests {
             }],
             dead_bodies: vec![],
         };
-        let id_e = mem.update(&[], 736, 26_000, 2560, 1440, (0, 0), &d2).unwrap().track_id;
+        let id_e = mem.update(&[], 736, 26_000, 2560, 1440, (0, 0), false, &d2).unwrap().track_id;
         assert_ne!(id_e, id_b);
 
         let e_near = body_at(360.0, 328.0, true);
@@ -1158,8 +1235,8 @@ mod tests {
             kill_markers: vec![],
             dead_bodies: vec![],
         };
-        mem.update(&[], 736, 42_000, 2560, 1440, (0, 0), &no_kill);
-        mem.update(&[], 736, 58_000, 2560, 1440, (0, 0), &no_kill);
+        mem.update(&[], 736, 42_000, 2560, 1440, (0, 0), false, &no_kill);
+        mem.update(&[], 736, 58_000, 2560, 1440, (0, 0), false, &no_kill);
 
         let d3 = FrameDetections {
             bodies: vec![e_near, h],
@@ -1171,7 +1248,7 @@ mod tests {
             }],
             dead_bodies: vec![],
         };
-        let out_h = mem.update(&[], 736, 74_000, 2560, 1440, (0, 0), &d3).unwrap();
+        let out_h = mem.update(&[], 736, 74_000, 2560, 1440, (0, 0), false, &d3).unwrap();
         assert_ne!(out_h.track_id, id_b);
         assert_ne!(out_h.track_id, id_e);
         assert!(out_h.error_px.x < -100.0, "must track H on left, got {:?}", out_h.error_px);
@@ -1223,14 +1300,14 @@ mod tests {
             dead_bodies: vec![],
         };
 
-        let at_0 = mem.update(&[], 736, 10_000, 2560, 1440, (0, 0), &d).unwrap();
+        let at_0 = mem.update(&[], 736, 10_000, 2560, 1440, (0, 0), false, &d).unwrap();
         assert!(at_0.error_px.y.abs() < 4.0, "must start on closest part (legs), got {:?}", at_0.error_px);
 
-        let mid = mem.update(&[], 736, 95_000, 2560, 1440, (0, 0), &d).unwrap();
+        let mid = mem.update(&[], 736, 95_000, 2560, 1440, (0, 0), false, &d).unwrap();
         assert!(mid.error_px.y < -25.0 && mid.error_px.y > -85.0, "mid-migration should pass torso (~-50), got {:?}", mid.error_px);
 
         // By +210ms (past max 200ms migration), must be locked on head (y=275 -> error_y ≈ -93)
-        let final_head = mem.update(&[], 736, 225_000, 2560, 1440, (0, 0), &d).unwrap();
+        let final_head = mem.update(&[], 736, 225_000, 2560, 1440, (0, 0), false, &d).unwrap();
         assert!(final_head.error_px.y < -88.0, "expected head arrival after ~150-200ms, got {:?}", final_head.error_px);
     }
 
@@ -1274,7 +1351,7 @@ mod tests {
             kill_markers: vec![],
             dead_bodies: vec![],
         };
-        let out = mem.update(&[], 736, 16_000, 2560, 1440, (0, 0), &d_legs).unwrap();
+        let out = mem.update(&[], 736, 16_000, 2560, 1440, (0, 0), false, &d_legs).unwrap();
         // Closest leg center is at x=332 -> error_x ≈ -36 (aims at leg hitbox, NOT empty air at 368)
         assert!((out.error_px.x + 36.0).abs() < 3.0, "expected closer leg x=-36, got {:?}", out.error_px);
     }
@@ -1295,7 +1372,7 @@ mod tests {
             kill_markers: vec![],
             dead_bodies: vec![],
         };
-        let id_left = mem.update(&[], 736, 16_000, 2560, 1440, (0, 0), &d1).unwrap().track_id;
+        let id_left = mem.update(&[], 736, 16_000, 2560, 1440, (0, 0), false, &d1).unwrap().track_id;
 
         // Now user steers mouse right so background shifts left & Right is now noticeably closer (398) than Left (258 -> 110px away)
         let left_shifted = body_at(220.0, 328.0, true);  // cx = 240 (128px left)
@@ -1305,7 +1382,7 @@ mod tests {
             kill_markers: vec![],
             dead_bodies: vec![],
         };
-        let out2 = mem.update(&[], 736, 32_000, 2560, 1440, (0, 0), &d2).unwrap();
+        let out2 = mem.update(&[], 736, 32_000, 2560, 1440, (0, 0), false, &d2).unwrap();
         assert_ne!(out2.track_id, id_left, "must switch cleanly to right target when mouse moves toward it");
 
         // Also test user_steered_toward geometric helper when Left is still closer than Right (-80 vs +190),
@@ -1334,7 +1411,7 @@ mod tests {
             kill_markers: vec![],
             dead_bodies: vec![],
         };
-        assert!(mem.update(&[], 736, 16_000, 2560, 1440, (0, 0), &d_far).is_none());
+        assert!(mem.update(&[], 736, 16_000, 2560, 1440, (0, 0), false, &d_far).is_none());
 
         // Distance 305 px -> INSIDE 320px circle
         let inside = body_at(673.0 - 20.0, 328.0, true);
@@ -1343,6 +1420,229 @@ mod tests {
             kill_markers: vec![],
             dead_bodies: vec![],
         };
-        assert!(mem.update(&[], 736, 32_000, 2560, 1440, (0, 0), &d_in).is_some());
+        assert!(mem.update(&[], 736, 32_000, 2560, 1440, (0, 0), false, &d_in).is_some());
+    }
+
+    fn make_shifted_block_rgb(side: usize, shift_x: i32) -> Vec<u8> {
+        let mut buf = vec![0u8; side * side * 3];
+        for y in 0..side {
+            let fy = y as f32;
+            for x in 0..side {
+                let sx = (x as i32 - shift_x).rem_euclid(side as i32) as f32;
+                let v = (128.0
+                    + 60.0 * (sx * 0.051 + fy * 0.029).sin()
+                    + 50.0 * (sx * 0.023 - fy * 0.047).cos()) as u8;
+                let i = (y * side + x) * 3;
+                buf[i] = v;
+                buf[i + 1] = v;
+                buf[i + 2] = v;
+            }
+        }
+        buf
+    }
+
+    #[test]
+    fn one_euro_filters_box_flicker_reversal_dampens_and_firing_protects_scale() {
+        let mut mem = TemporalMemory::new(
+            736,
+            MemoryConfig::default(),
+            DetectionConfig::default(),
+            CurveConfig {
+                lead_ms: 0.0,
+                ..CurveConfig::default()
+            },
+        );
+
+        // 1. OneEuroFilter attenuates +/- 4px YOLO box quantization flicker around target center.
+        let d_a = FrameDetections {
+            bodies: vec![body_at(348.0, 358.0, true)],
+            ..Default::default()
+        };
+        let d_b = FrameDetections {
+            bodies: vec![body_at(352.0, 358.0, true)],
+            ..Default::default()
+        };
+        let o1 = mem.update(&[], 736, 16_000, 2560, 1440, (0, 0), false, &d_a).unwrap();
+        let o2 = mem.update(&[], 736, 32_000, 2560, 1440, (0, 0), false, &d_b).unwrap();
+        assert!(
+            (o2.error_px.x - o1.error_px.x).abs() < 3.2,
+            "OneEuro should smooth raw 4px flicker, got delta {}",
+            (o2.error_px.x - o1.error_px.x).abs()
+        );
+
+        // 2. Rapid counter-strafe reversal immediately damps old positive velocity below zero.
+        let mut mem_rev = TemporalMemory::new(
+            736,
+            MemoryConfig::default(),
+            DetectionConfig::default(),
+            CurveConfig::default(),
+        );
+        for step in 0..6 {
+            let d = FrameDetections {
+                bodies: vec![body_at(300.0 + step as f32 * 18.0, 358.0, true)],
+                ..Default::default()
+            };
+            mem_rev.update(&[], 736, 16_000 * (step + 1), 2560, 1440, (0, 0), false, &d);
+        }
+        let before_rev = mem_rev
+            .update(
+                &[],
+                736,
+                112_000,
+                2560,
+                1440,
+                (0, 0),
+                false,
+                &FrameDetections {
+                    bodies: vec![body_at(408.0, 358.0, true)],
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert!(before_rev.vel_px_s.x > 400.0);
+
+        let after_rev = mem_rev
+            .update(
+                &[],
+                736,
+                128_000,
+                2560,
+                1440,
+                (0, 0),
+                false,
+                &FrameDetections {
+                    bodies: vec![body_at(384.0, 358.0, true)],
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert!(
+            after_rev.vel_px_s.x < 0.0,
+            "counter-strafe reversal must immediately flip velocity sign, got {}",
+            after_rev.vel_px_s.x
+        );
+
+        // 3. Firing protects cpp calibration from recoil noise and requires >= 40px switch effort.
+        let mut mem_fire = TemporalMemory::new(
+            736,
+            MemoryConfig::default(),
+            DetectionConfig::default(),
+            CurveConfig::default(),
+        );
+        let init_cpp = mem_fire.counts_per_px();
+        let bg0 = make_shifted_block_rgb(736, 0);
+        let bg32 = make_shifted_block_rgb(736, -32);
+        let bg64 = make_shifted_block_rgb(736, -64);
+
+        let f1 = mem_fire
+            .update(
+                &bg0,
+                736,
+                16_000,
+                2560,
+                1440,
+                (0, 0),
+                false,
+                &FrameDetections {
+                    bodies: vec![body_at(330.0, 340.0, true), body_at(450.0, 340.0, true)],
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let id_left = f1.track_id;
+
+        // While firing, a 32px manual shift (< 40px guard) must not switch away from the active enemy.
+        let f2 = mem_fire
+            .update(
+                &bg32,
+                736,
+                32_000,
+                2560,
+                1440,
+                (0, 0),
+                true,
+                &FrameDetections {
+                    bodies: vec![body_at(298.0, 340.0, true), body_at(418.0, 340.0, true)],
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            f2.track_id, id_left,
+            "recoil under firing must not trigger target switch (f1={f1:?}, f2={f2:?})"
+        );
+
+        // Once firing stops, another 32px manual steer toward right enemy switches cleanly.
+        let f3 = mem_fire
+            .update(
+                &bg64,
+                736,
+                48_000,
+                2560,
+                1440,
+                (0, 0),
+                false,
+                &FrameDetections {
+                    bodies: vec![body_at(266.0, 340.0, true), body_at(386.0, 340.0, true)],
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_ne!(f3.track_id, id_left, "manual steer after firing stops must switch target");
+
+        // Firing also freezes online counts_per_px adaptation when MAKCU output opposes CMC pan.
+        let mut mem_cpp = TemporalMemory::new(
+            736,
+            MemoryConfig::default(),
+            DetectionConfig::default(),
+            CurveConfig::default(),
+        );
+        mem_cpp.update(
+            &bg0,
+            736,
+            16_000,
+            2560,
+            1440,
+            (0, 0),
+            false,
+            &FrameDetections {
+                bodies: vec![body_at(348.0, 340.0, true)],
+                ..Default::default()
+            },
+        );
+        mem_cpp.update(
+            &bg32,
+            736,
+            32_000,
+            2560,
+            1440,
+            (20, 0),
+            true,
+            &FrameDetections {
+                bodies: vec![body_at(316.0, 340.0, true)],
+                ..Default::default()
+            },
+        );
+        assert!(
+            (mem_cpp.counts_per_px().x - init_cpp.x).abs() < 1e-6,
+            "firing must freeze counts_per_px calibration"
+        );
+        mem_cpp.update(
+            &bg64,
+            736,
+            48_000,
+            2560,
+            1440,
+            (20, 0),
+            false,
+            &FrameDetections {
+                bodies: vec![body_at(284.0, 340.0, true)],
+                ..Default::default()
+            },
+        );
+        assert!(
+            (mem_cpp.counts_per_px().x - init_cpp.x).abs() > 1e-4,
+            "non-firing pan with valid sent counts must adapt counts_per_px"
+        );
     }
 }

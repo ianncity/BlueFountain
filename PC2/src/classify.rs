@@ -121,6 +121,8 @@ impl Detector {
             .map_err(|e| format!("Session::builder: {e}"))?
             .with_optimization_level(GraphOptimizationLevel::Level3)
             .map_err(|e| format!("opt level: {e}"))?
+            .with_parallel_execution(false)
+            .map_err(|e| format!("sequential execution mode: {e}"))?
             .with_intra_threads(cfg.infer_threads)
             .map_err(|e| format!("intra threads: {e}"))?
             .with_execution_providers([ep])

@@ -217,7 +217,10 @@ fn main() {
     let ctrl_cfg = cfg.curve.clone();
     let control_thread = thread::spawn(move || {
         unsafe { SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED) };
-        let mut planner = match CurveSession::create_planner(&ab_model, 7) {
+        let seed = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(7, |d| (d.as_nanos() as u64) | 1);
+        let mut planner = match CurveSession::create_planner(&ab_model, seed) {
             Ok(p) => p,
             Err(e) => {
                 eprintln!("ABCurves planner creation failed: {e}");
@@ -367,6 +370,7 @@ fn main() {
             meta.full_width,
             meta.full_height,
             sent,
+            makcu.is_firing(),
             &dets,
         );
 

@@ -15,6 +15,7 @@ pub struct MakcuBridge {
     device: Device,
     gate_btn: Button,
     gate_pressed: Arc<AtomicBool>,
+    left_pressed: Arc<AtomicBool>,
     sent_dx: Arc<AtomicI32>,
     sent_dy: Arc<AtomicI32>,
     _watcher_stop: Arc<AtomicBool>,
@@ -44,23 +45,25 @@ impl MakcuBridge {
         let btn_rx = dev.button_events();
         let conn_rx = dev.connection_events();
         let initial_pressed = dev.button_state(gate_btn).unwrap_or(false);
+        let initial_left = dev.button_state(Button::Left).unwrap_or(false);
 
         let gate_pressed = Arc::new(AtomicBool::new(initial_pressed));
+        let left_pressed = Arc::new(AtomicBool::new(initial_left));
         let stop = Arc::new(AtomicBool::new(false));
         spawn_button_watcher(
             gate_btn,
             Arc::clone(&gate_pressed),
+            Arc::clone(&left_pressed),
             Arc::clone(&stop),
             btn_rx,
             conn_rx,
-            dev.clone_config_hint(),
         );
 
-        // Wrap device reconnection stream check directly inside `MakcuBridge` without needing Device Clone.
         let bridge = Self {
             device: dev,
             gate_btn,
             gate_pressed,
+            left_pressed,
             sent_dx: Arc::new(AtomicI32::new(0)),
             sent_dy: Arc::new(AtomicI32::new(0)),
             _watcher_stop: stop,
@@ -79,6 +82,12 @@ impl MakcuBridge {
     #[inline]
     pub fn is_gate_held(&self) -> bool {
         self.gate_pressed.load(Ordering::Relaxed)
+    }
+
+    /// True while left mouse button (firing/spraying) is physically pressed on the passthrough mouse.
+    #[inline]
+    pub fn is_firing(&self) -> bool {
+        self.left_pressed.load(Ordering::Relaxed)
     }
 
     /// Emits a non-blocking fire-and-forget relative HID movement `(dx, dy)` over 4 Mbaud serial.
@@ -101,6 +110,9 @@ impl MakcuBridge {
             if let Ok(state) = self.device.button_state(self.gate_btn) {
                 self.gate_pressed.store(state, Ordering::Relaxed);
             }
+            if let Ok(left) = self.device.button_state(Button::Left) {
+                self.left_pressed.store(left, Ordering::Relaxed);
+            }
         }
     }
 
@@ -122,30 +134,24 @@ impl Drop for MakcuBridge {
     }
 }
 
-trait ConfigHintExt {
-    fn clone_config_hint(&self) -> ();
-}
-
-impl ConfigHintExt for Device {
-    fn clone_config_hint(&self) -> () {}
-}
-
 fn spawn_button_watcher(
     gate_btn: Button,
     gate_pressed: Arc<AtomicBool>,
+    left_pressed: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
     btn_rx: Receiver<ButtonMask>,
     conn_rx: Receiver<ConnectionState>,
-    _: (),
 ) {
     thread::spawn(move || {
         while !stop.load(Ordering::Relaxed) {
             if let Ok(mask) = btn_rx.recv_timeout(Duration::from_millis(50)) {
                 gate_pressed.store(mask.is_pressed(gate_btn), Ordering::Relaxed);
+                left_pressed.store(mask.left(), Ordering::Relaxed);
             }
             while let Ok(state) = conn_rx.try_recv() {
                 if !matches!(state, ConnectionState::Connected) {
                     gate_pressed.store(false, Ordering::Relaxed);
+                    left_pressed.store(false, Ordering::Relaxed);
                 }
             }
         }
