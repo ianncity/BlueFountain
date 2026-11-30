@@ -119,6 +119,7 @@ impl UdpFrameReceiver {
         })
     }
 
+    #[cfg(test)]
     pub fn local_addr(&self) -> io::Result<SocketAddr> {
         self.socket.local_addr()
     }
