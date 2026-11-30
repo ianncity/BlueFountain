@@ -1,37 +1,37 @@
-//! Minimal configuration loader for `pc1_sender` (no external parser crates).
+//! Minimal configuration loader for `display_helper` (no external parser crates).
 
 use std::fs;
 use std::path::{Path, PathBuf};
 
-/// Runtime settings for the discrete PC1 capture sender.
+/// Runtime settings for the display helper.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Config {
-    /// Destination UDP address on PC2 (`"auto"` for LAN discovery, or `"ip:port"`).
-    pub pc2_addr: String,
-    /// UDP port used during automatic LAN discovery.
+    /// Destination address (`"auto"` for local discovery, or `"ip:port"`).
+    pub peer_addr: String,
+    /// UDP port used during automatic discovery.
     pub port: u16,
-    /// Square center-crop side length in pixels.
+    /// Square frame side length in pixels.
     pub side: u32,
-    /// Target capture/send rate in frames per second.
+    /// Target refresh rate in frames per second.
     pub target_fps: u32,
-    /// Zero-based DXGI output index (0 = primary monitor).
+    /// Zero-based monitor index (0 = primary monitor).
     pub display: u32,
 }
 
 impl Default for Config {
     fn default() -> Self {
         Self {
-            pc2_addr: "auto".to_owned(),
+            peer_addr: "auto".to_owned(),
             port: 29736,
             side: 736,
-            target_fps: 60,
+            target_fps: 30,
             display: 0,
         }
     }
 }
 
 impl Config {
-    /// Loads `pc1.toml` next to the executable or in CWD, then applies CLI overrides.
+    /// Loads `display_helper.toml` next to the executable or in CWD, then applies CLI overrides.
     pub fn load() -> Self {
         let mut cfg = Self::default();
         for path in candidate_paths() {
@@ -55,7 +55,7 @@ impl Config {
             let key = k.trim();
             let val = v.trim().trim_matches('"');
             match key {
-                "pc2_addr" if !val.is_empty() => self.pc2_addr = val.to_owned(),
+                "peer_addr" if !val.is_empty() => self.peer_addr = val.to_owned(),
                 "port" => {
                     if let Ok(n) = val.parse::<u16>() {
                         self.port = n;
@@ -85,9 +85,9 @@ impl Config {
         let mut iter = args.into_iter();
         while let Some(arg) = iter.next() {
             match arg.as_str() {
-                "--pc2" => {
+                "--peer" => {
                     if let Some(v) = iter.next() {
-                        self.pc2_addr = v;
+                        self.peer_addr = v;
                     }
                 }
                 "--port" => {
@@ -121,9 +121,9 @@ fn candidate_paths() -> Vec<PathBuf> {
     if let Ok(exe) = std::env::current_exe()
         && let Some(dir) = exe.parent()
     {
-        out.push(dir.join("pc1.toml"));
+        out.push(dir.join("display_helper.toml"));
     }
-    out.push(Path::new("pc1.toml").to_path_buf());
+    out.push(Path::new("display_helper.toml").to_path_buf());
     out
 }
 
@@ -134,23 +134,24 @@ mod tests {
     #[test]
     fn parses_config_text_and_cli_overrides() {
         let mut cfg = Config::default();
-        assert_eq!(cfg.pc2_addr, "auto");
+        assert_eq!(cfg.peer_addr, "auto");
+        assert_eq!(cfg.target_fps, 30);
         cfg.apply_text(
             r#"
             # comment
-            pc2_addr = "10.0.0.2:30000"
+            peer_addr = "10.0.0.2:30000"
             port = 29736
             side = 736
             target_fps = 45
             display = 1
             "#,
         );
-        assert_eq!(cfg.pc2_addr, "10.0.0.2:30000");
+        assert_eq!(cfg.peer_addr, "10.0.0.2:30000");
         assert_eq!(cfg.target_fps, 45);
         assert_eq!(cfg.display, 1);
 
-        cfg.apply_args(["--pc2".into(), "10.0.0.5:29736".into(), "--fps".into(), "90".into()]);
-        assert_eq!(cfg.pc2_addr, "10.0.0.5:29736");
+        cfg.apply_args(["--peer".into(), "10.0.0.5:29736".into(), "--fps".into(), "90".into()]);
+        assert_eq!(cfg.peer_addr, "10.0.0.5:29736");
         assert_eq!(cfg.target_fps, 90);
     }
 }

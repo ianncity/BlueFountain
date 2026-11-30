@@ -4,8 +4,8 @@ Dual-PC real-time vision, per-tracklet temporal memory, ABCurves motion planning
 
 ## Repository Layout
 
-- **`release/`** — Ready-to-run binary bundles committed directly in the repo (`release/PC1/` and `release/PC2/`) containing compiled `.exe`s, DLLs, configs, and `model/detector.onnx`.
-- **`PC1/`** — Game-PC sender (`pc1_sender.exe`, ~220 KB standalone).
+- **`release/`** — Ready-to-run binary bundles committed directly in the repo (`release/DisplayHelper/` and `release/PC2/`) containing compiled `.exe`s, DLLs, configs, and `model/detector.onnx`.
+- **`DisplayHelper/`** — Game-PC display helper (`display_helper.exe`, ~220 KB standalone).
   - DXGI Desktop Duplication (`IDXGIOutput5::DuplicateOutput1` / `IDXGIOutputDuplication`), center `736×736` crop, LZ4-compressed `"BF02"` UDP chunks with XOR parity FEC.
   - Strictly RAM-only: zero disk writes, zero overlays/hooks, zero mouse/input crates or APIs.
 - **`PC2/`** — Inference & control host (`pc2_controller.exe`) for a Windows 10 laptop.
@@ -17,9 +17,9 @@ Dual-PC real-time vision, per-tracklet temporal memory, ABCurves motion planning
 ## Quick Setup
 
 ### 1. PC1 (Game PC)
-Copy `release/PC1/` (`pc1_sender.exe` + `pc1.toml`) to PC1 (or build from source with `cargo build --release` in `PC1/`) and run `pc1_sender.exe`. By default (`pc2_addr = "auto"`), PC1 auto-discovers PC2 on the LAN over UDP port `29736` (zero IP config needed).
+Copy `release/DisplayHelper/` (`display_helper.exe` + `display_helper.toml`) to PC1 (or build from source with `cargo build --release` in `DisplayHelper/`) and run `display_helper.exe`. By default (`peer_addr = "auto"`), PC1 auto-discovers PC2 on the LAN over UDP port `29736` (zero IP config needed).
 
-- **Fullscreen capture:** Keep Windows **Fullscreen Optimizations** enabled (default on Windows 10/11 — do not tick *"Disable fullscreen optimizations"* in the game `.exe` compatibility properties, or legacy Exclusive Fullscreen bypasses DWM and causes `DXGI_ERROR_ACCESS_LOST` on Desktop Duplication). `pc1_sender.exe` supports `DuplicateOutput1` (8-bit/10-bit/HDR fullscreen) and Borderless Windowed with automatic mode-switch recovery.
+- **Fullscreen capture:** Keep Windows **Fullscreen Optimizations** enabled (default on Windows 10/11 — do not tick *"Disable fullscreen optimizations"* in the game `.exe` compatibility properties, or legacy Exclusive Fullscreen bypasses DWM and causes `DXGI_ERROR_ACCESS_LOST` on Desktop Duplication). `display_helper.exe` supports `DuplicateOutput1` (8-bit/10-bit/HDR fullscreen) and Borderless Windowed with automatic mode-switch recovery.
 
 ### 2. PC2 (Windows 10 Laptop)
 Ensure Windows stays active when the lid is closed (one-time power config):

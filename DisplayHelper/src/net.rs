@@ -36,29 +36,23 @@ pub struct FrameMeta {
 /// Sends compressed RGB frames over UDP with XOR FEC and TX micro-pacing (zero per-frame allocs).
 pub struct UdpFrameSender {
     socket: UdpSocket,
-    target_addr: SocketAddr,
     compressed: Vec<u8>,
     packet: Vec<u8>,
     parity: Vec<u8>,
 }
 
 impl UdpFrameSender {
-    /// Creates a connected UDP sender targeting `pc2_addr`.
-    pub fn connect_addr(pc2_addr: SocketAddr, max_raw_bytes: usize) -> io::Result<Self> {
+    /// Creates a connected UDP sender targeting `peer_addr`.
+    pub fn connect_addr(peer_addr: SocketAddr, max_raw_bytes: usize) -> io::Result<Self> {
         let socket = UdpSocket::bind("0.0.0.0:0")?;
-        socket.connect(pc2_addr)?;
+        socket.connect(peer_addr)?;
         let cap = lz4_flex::block::get_maximum_output_size(max_raw_bytes) + 4;
         Ok(Self {
             socket,
-            target_addr: pc2_addr,
             compressed: Vec::with_capacity(cap),
             packet: Vec::with_capacity(MAX_DATAGRAM_BYTES),
             parity: vec![0u8; CHUNK_DATA_BYTES],
         })
-    }
-
-    pub fn target_addr(&self) -> SocketAddr {
-        self.target_addr
     }
 
     /// Compresses `rgb` in RAM and transmits data chunks + 1 XOR parity packet per 16-chunk block.
@@ -143,8 +137,8 @@ fn local_lan_ipv4() -> Option<Ipv4Addr> {
 }
 
 /// Broadcasts/multicasts `BFD1?` on `port` across active LAN and loopback interfaces, waiting up
-/// to `timeout` for PC2's `BFD1!` reply (prevents Hyper-V/WSL/VPN virtual adapters swallowing probes).
-pub fn discover_pc2_once(port: u16, timeout: Duration) -> Option<SocketAddr> {
+/// to `timeout` for the host's `BFD1!` reply (prevents Hyper-V/WSL/VPN virtual adapters swallowing probes).
+pub fn discover_peer_once(port: u16, timeout: Duration) -> Option<SocketAddr> {
     let mut sockets = Vec::with_capacity(2);
 
     if let Some(lan_ip) = local_lan_ipv4()
@@ -265,7 +259,7 @@ mod tests {
             }
         });
 
-        let found = discover_pc2_once(port, Duration::from_millis(300));
+        let found = discover_peer_once(port, Duration::from_millis(300));
         let _ = h.join();
         assert_eq!(found.map(|a| a.port()), Some(port));
     }

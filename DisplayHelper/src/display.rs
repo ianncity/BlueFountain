@@ -1,4 +1,4 @@
-//! RAM-only DXGI Desktop Duplication capturer cropping the centered square ROI on GPU.
+//! RAM-only display frame source cropping the centered square region on GPU.
 
 use windows::Win32::Foundation::HMODULE;
 use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_UNKNOWN;
@@ -98,14 +98,14 @@ impl Session {
     fn open(display: u32, side: u32) -> Result<Self, String> {
         unsafe {
             let factory: IDXGIFactory1 =
-                CreateDXGIFactory1().map_err(|e| format!("CreateDXGIFactory1: {e}"))?;
+                CreateDXGIFactory1().map_err(|e| format!("display factory: {e}"))?;
 
-            // Walk all DXGI adapters and their outputs so multi-GPU / Optimus laptops resolve cleanly.
+            // Walk all adapters and their outputs so multi-GPU / Optimus laptops resolve cleanly.
             let mut global_idx = 0u32;
             let mut adapter_idx = 0u32;
             let (chosen_adapter, chosen_output) = loop {
                 let Ok(adapter) = factory.EnumAdapters1(adapter_idx) else {
-                    return Err(format!("DXGI output index {display} not found"));
+                    return Err(format!("monitor index {display} not found"));
                 };
                 let mut out_idx = 0u32;
                 let found = loop {
@@ -126,10 +126,10 @@ impl Session {
 
             let output1: IDXGIOutput1 = chosen_output
                 .cast()
-                .map_err(|e| format!("IDXGIOutput1 cast: {e}"))?;
+                .map_err(|e| format!("display output: {e}"))?;
             let adapter_base: IDXGIAdapter = chosen_adapter
                 .cast()
-                .map_err(|e| format!("IDXGIAdapter cast: {e}"))?;
+                .map_err(|e| format!("display adapter: {e}"))?;
             let mut device = None;
             let mut context = None;
             D3D11CreateDevice(
@@ -143,10 +143,10 @@ impl Session {
                 None,
                 Some(&mut context),
             )
-            .map_err(|e| format!("D3D11CreateDevice: {e}"))?;
+            .map_err(|e| format!("graphics device: {e}"))?;
 
-            let device = device.ok_or("D3D11CreateDevice returned no device")?;
-            let context = context.ok_or("D3D11CreateDevice returned no context")?;
+            let device = device.ok_or("graphics device unavailable")?;
+            let context = context.ok_or("graphics context unavailable")?;
 
             // Prefer DuplicateOutput1 (Windows 10+) so 10-bit/HDR fullscreen swapchains pass through directly.
             let supported_formats = [
@@ -162,7 +162,7 @@ impl Session {
             } else {
                 output1
                     .DuplicateOutput(&device)
-                    .map_err(|e| format!("DuplicateOutput: {e}"))?
+                    .map_err(|e| format!("display attach: {e}"))?
             };
             let dupl_desc = dupl.GetDesc();
             let full_width = dupl_desc.ModeDesc.Width.max(1);
@@ -199,9 +199,9 @@ impl Session {
                     return Ok(CaptureStatus::Unchanged);
                 }
                 if is_reset_error(code) {
-                    return Err(CaptureErr::ResetNeeded(format!("DXGI reset: {err}")));
+                    return Err(CaptureErr::ResetNeeded(format!("display reset: {err}")));
                 }
-                return Err(CaptureErr::Fatal(format!("AcquireNextFrame: {err}")));
+                return Err(CaptureErr::Fatal(format!("frame acquire: {err}")));
             }
         }
         let _guard = FrameReleaseGuard(&self.dupl);
@@ -220,12 +220,12 @@ impl Session {
         };
         let src_tex: ID3D11Texture2D = res
             .cast()
-            .map_err(|e| CaptureErr::Fatal(format!("Texture2D cast: {e}")))?;
+            .map_err(|e| CaptureErr::Fatal(format!("display frame: {e}")))?;
         let mut src_desc = D3D11_TEXTURE2D_DESC::default();
         unsafe { src_tex.GetDesc(&mut src_desc) };
 
         if src_desc.Width != self.full_width || src_desc.Height != self.full_height {
-            return Err(CaptureErr::ResetNeeded("desktop dimensions changed".into()));
+            return Err(CaptureErr::ResetNeeded("display dimensions changed".into()));
         }
 
         if src_desc.Format != self.staging_fmt {
@@ -269,7 +269,7 @@ impl Session {
             let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
             self.context
                 .Map(&self.staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
-                .map_err(|e| CaptureErr::Fatal(format!("Map staging: {e}")))?;
+                .map_err(|e| CaptureErr::Fatal(format!("frame map: {e}")))?;
 
             let decode_res = decode_rows(
                 mapped.pData as *const u8,
@@ -334,9 +334,9 @@ fn create_staging(
     unsafe {
         device
             .CreateTexture2D(&desc, None, Some(&mut tex))
-            .map_err(|e| format!("CreateTexture2D staging: {e}"))?;
+            .map_err(|e| format!("frame buffer: {e}"))?;
     }
-    tex.ok_or_else(|| "CreateTexture2D returned None".to_owned())
+    tex.ok_or_else(|| "frame buffer unavailable".to_owned())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -358,7 +358,7 @@ unsafe fn decode_rows(
         | DXGI_FORMAT_R8G8B8A8_UNORM
         | DXGI_FORMAT_R8G8B8A8_UNORM_SRGB
         | DXGI_FORMAT_R10G10B10A2_UNORM => 4,
-        other => return Err(format!("unsupported DXGI format: {}", other.0)),
+        other => return Err(format!("unsupported display format: {}", other.0)),
     };
 
     for row in 0..copy_h {

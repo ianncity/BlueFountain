@@ -98,7 +98,7 @@ impl Default for DetectionConfig {
             model_path: "model/detector.onnx".to_owned(),
             base_conf: 0.32,
             relaxed_conf: 0.28,
-            relax_frames: 15,
+            relax_frames: 8,
             infer_threads: 2,
             head_frac: 0.14,
             torso_frac: 0.34,
@@ -111,9 +111,9 @@ impl Default for MemoryConfig {
     fn default() -> Self {
         Self {
             history_len: 10,
-            miss_expire_frames: 12,
+            miss_expire_frames: 6,
             kill_lock_frames: 12,
-            dead_lock_frames: 10,
+            dead_lock_frames: 5,
             step_up_ms: 175,
             max_acquire_px: 320.0,
             init_counts_per_px: 1.15,

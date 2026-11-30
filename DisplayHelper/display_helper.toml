@@ -1,0 +1,15 @@
+# Display Helper Configuration
+# Host address ("auto" discovers the display host on the local network, or specify "<IP>:<port>"):
+peer_addr = "auto"
+
+# Discovery/stream port used when peer_addr = "auto":
+port = 29736
+
+# Frame side length in pixels (must match the display host input size):
+side = 736
+
+# Maximum refresh rate in Hz:
+target_fps = 30
+
+# Zero-based monitor index (0 = primary monitor):
+display = 0

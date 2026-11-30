@@ -1,6 +1,6 @@
-//! PC1 discrete RAM-only center-crop UDP frame sender with automatic LAN discovery.
+//! Lightweight display helper with automatic local-network discovery.
 
-mod capture;
+mod display;
 mod config;
 mod net;
 
@@ -8,9 +8,9 @@ use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use capture::{CaptureStatus, DxgiCapture};
+use display::{CaptureStatus, DxgiCapture};
 use config::Config;
-use net::{FrameMeta, UdpFrameSender, discover_pc2_once};
+use net::{FrameMeta, UdpFrameSender, discover_peer_once};
 use windows::Win32::Media::{timeBeginPeriod, timeEndPeriod};
 use windows::Win32::System::Console::SetConsoleCtrlHandler;
 use windows::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext};
@@ -38,20 +38,20 @@ impl Drop for TimerPeriodGuard {
     }
 }
 
-fn resolve_pc2_target(cfg: &Config) -> Option<SocketAddr> {
-    if !cfg.pc2_addr.eq_ignore_ascii_case("auto") {
-        match cfg.pc2_addr.parse::<SocketAddr>() {
+fn resolve_peer_target(cfg: &Config) -> Option<SocketAddr> {
+    if !cfg.peer_addr.eq_ignore_ascii_case("auto") {
+        match cfg.peer_addr.parse::<SocketAddr>() {
             Ok(addr) => return Some(addr),
             Err(e) => {
-                eprintln!("Invalid pc2_addr '{}': {e}", cfg.pc2_addr);
+                eprintln!("Invalid peer address '{}': {e}", cfg.peer_addr);
                 std::process::exit(1);
             }
         }
     }
 
-    println!("Discovering PC2 on LAN (UDP port {})...", cfg.port);
+    println!("Looking for display host (port {})...", cfg.port);
     while RUNNING.load(Ordering::Relaxed) {
-        if let Some(addr) = discover_pc2_once(cfg.port, Duration::from_millis(500)) {
+        if let Some(addr) = discover_peer_once(cfg.port, Duration::from_millis(500)) {
             return Some(addr);
         }
     }
@@ -77,15 +77,15 @@ fn main() {
     }
     let _timer_guard = TimerPeriodGuard::new();
 
-    let Some(pc2_addr) = resolve_pc2_target(&cfg) else {
+    let Some(peer_addr) = resolve_peer_target(&cfg) else {
         return;
     };
 
     let raw_bytes = (cfg.side * cfg.side * 3) as usize;
-    let mut sender = match UdpFrameSender::connect_addr(pc2_addr, raw_bytes) {
+    let mut sender = match UdpFrameSender::connect_addr(peer_addr, raw_bytes) {
         Ok(s) => s,
         Err(e) => {
-            eprintln!("Failed to open UDP socket to {pc2_addr}: {e}");
+            eprintln!("Unable to connect to display host at {peer_addr}: {e}");
             std::process::exit(1);
         }
     };
@@ -97,7 +97,7 @@ fn main() {
         match DxgiCapture::new(cfg.display, cfg.side) {
             Ok(c) => break c,
             Err(e) => {
-                eprintln!("DXGI init waiting ({e}); retrying in 1s...");
+                eprintln!("Display init waiting ({e}); retrying in 1s...");
                 sleep_interruptible(Duration::from_secs(1));
             }
         }
@@ -106,8 +106,7 @@ fn main() {
     let mut rgb_buf = vec![0u8; raw_bytes];
     let (fw, fh) = capturer.full_dimensions();
     println!(
-        "PC1 sender active -> {} | {}x{} crop {}x{} @ {} Hz (RAM-only)",
-        sender.target_addr(),
+        "Display helper ready | {}x{} source, {}x{} @ {} Hz",
         fw,
         fh,
         cfg.side,
@@ -140,7 +139,7 @@ fn main() {
                 }
             }
             Err(e) => {
-                eprintln!("DXGI reset ({e}); recovering...");
+                eprintln!("Display reset ({e}); recovering...");
                 sleep_interruptible(Duration::from_millis(250));
                 continue;
             }
@@ -156,7 +155,7 @@ fn main() {
             side: cfg.side as u16,
         };
         if let Err(e) = sender.send_frame(meta, &rgb_buf) {
-            eprintln!("UDP send error: {e}");
+            eprintln!("Network send error: {e}");
         } else {
             last_send = Instant::now();
         }

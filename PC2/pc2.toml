@@ -13,7 +13,7 @@ saturation = 1.22       # Moderate saturation boost (1.0 = neutral)
 model_path = "model/detector.onnx"
 base_conf = 0.32
 relaxed_conf = 0.28
-relax_frames = 15
+relax_frames = 8
 infer_threads = 2
 # Part priority ratios inside a grouped figure box if a specific part box is missing:
 head_frac = 0.14
@@ -23,9 +23,9 @@ legs_frac = 0.72
 [memory]
 # Per-tracklet 10-frame temporal memory & targeting:
 history_len = 10
-miss_expire_frames = 12
+miss_expire_frames = 6
 kill_lock_frames = 12
-dead_lock_frames = 10
+dead_lock_frames = 5
 # Closest-visible-part -> head migration duration in milliseconds (humanlike ~150-200 ms):
 step_up_ms = 175
 # Maximum target acquisition radius from center crosshair (320 px radius = 640x640 circle):

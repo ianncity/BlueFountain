@@ -1,12 +1,13 @@
-# Keep repository focused on PC1 & PC2 client crates and ready-to-run release bundles
+# Keep repository focused on client crates and ready-to-run release bundles
 *
 !.gitignore
 !README.md
+!AGENTS.md
 
-!PC1/
-!PC1/**
-PC1/target/
-PC1/Cargo.lock
+!DisplayHelper/
+!DisplayHelper/**
+DisplayHelper/target/
+DisplayHelper/Cargo.lock
 
 !PC2/
 !PC2/**

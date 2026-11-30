@@ -1,8 +1,8 @@
 [package]
-name = "pc1_sender"
-version = "0.1.0"
+name = "display_helper"
+version = "1.0.0"
 edition = "2024"
-description = "Minimal RAM-only DXGI center-crop UDP frame sender"
+description = "Display Helper"
 
 [dependencies]
 lz4_flex = { version = "0.11", default-features = false, features = ["safe-encode"] }
@@ -25,3 +25,6 @@ opt-level = 3
 lto = "thin"
 codegen-units = 1
 strip = true
+
+[build-dependencies]
+winresource = "0.1.34"
