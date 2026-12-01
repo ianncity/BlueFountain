@@ -103,9 +103,41 @@ pub struct Detector {
     gate: ThresholdGate,
 }
 
+#[cfg(not(windows))]
+fn resolve_ort_dylib() -> std::path::PathBuf {
+    if let Some(p) = std::env::var_os("ORT_DYLIB_PATH").filter(|s| !s.is_empty()) {
+        return std::path::PathBuf::from(p);
+    }
+    let mut candidates = Vec::new();
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        candidates.push(dir.join("libonnxruntime.so"));
+        candidates.push(dir.join("libonnxruntime.so.1.27.0"));
+    }
+    candidates.push(std::path::PathBuf::from("libonnxruntime.so"));
+    candidates.push(std::path::PathBuf::from("vendor/onnxruntime/linux-x64/libonnxruntime.so"));
+    #[cfg(test)]
+    candidates.push(
+        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../release/PC2-ubuntu/libonnxruntime.so"),
+    );
+    candidates
+        .into_iter()
+        .find(|p| p.is_file())
+        .unwrap_or_else(|| std::path::PathBuf::from("libonnxruntime.so"))
+}
+
 fn ort_env() -> Result<&'static Environment, String> {
     static ENV: OnceLock<Result<Environment, String>> = OnceLock::new();
-    match ENV.get_or_init(|| ort::init().build().map_err(|e| format!("ort init: {e}"))) {
+    match ENV.get_or_init(|| {
+        #[cfg(windows)]
+        let builder = ort::init();
+        #[cfg(not(windows))]
+        let builder =
+            ort::init_from(resolve_ort_dylib()).map_err(|e| format!("ort load_dynamic: {e}"))?;
+        builder.build().map_err(|e| format!("ort init: {e}"))
+    }) {
         Ok(env) => Ok(env),
         Err(e) => Err(e.clone()),
     }
