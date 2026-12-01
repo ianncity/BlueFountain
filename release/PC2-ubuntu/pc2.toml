@@ -32,10 +32,14 @@ step_up_ms = 175
 max_acquire_px = 320.0
 # Initial counts-per-pixel seed (auto-adapts continuously in X and Y from pan feedback):
 init_counts_per_px = 1.15
+# To use a measured scale, specify HID counts per pixel separately for X and Y:
+# fixed_counts_per_px = [1.15, 1.15]
 
 [curve]
 # ABCurves commitment interval in milliseconds (8, 16, or 32):
 commitment_ms = 16
+# Trajectory playback speed (1.0 = native timing, 2.0 = twice as fast):
+playback_speed = 1.20
 # Nominal perspective HFOV seed in degrees for pixel->angular conversion (adaptive via X/Y scale):
 seed_hfov_deg = 83.0
 # Optional manual deadband / lead overrides (0.0 lets native ABCurves handle settling & pursuit directly):

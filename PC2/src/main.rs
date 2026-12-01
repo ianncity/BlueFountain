@@ -26,7 +26,7 @@ use config::Config;
 use curve::{CurveSession, ObservationTarget};
 use diag::{StaticInfo, Telemetry};
 use grade::GradeWorkspace;
-use makcu_out::MakcuBridge;
+use makcu_out::{MakcuBridge, SentCounts};
 use memory::TemporalMemory;
 use net::{ReceivedMeta, UdpFrameReceiver};
 use types::Point;
@@ -112,8 +112,9 @@ impl Drop for LaptopRuntimeGuard {
 #[derive(Clone, Copy, Debug)]
 struct SharedSnapshot {
     frame_seq: u64,
-    captured_at: Instant,
-    target: Option<ObservationTarget>,
+    received_at: Instant,
+    sent_at_receive: SentCounts,
+    target: Option<(u64, ObservationTarget)>,
 }
 
 /// Double-buffered slot decoupling UDP/JPEG decode from GPU ONNX execution.
@@ -326,7 +327,8 @@ fn main() {
         let mut next_tick = Instant::now();
         let mut last_seq = 0u64;
         let mut was_gated = false;
-        let mut stale_cleared = false;
+        let mut active_gate_epoch = ctrl_makcu.gate_epoch();
+        let mut target_id = None;
 
         while RUNNING.load(Ordering::Relaxed) {
             let gated = ctrl_makcu.is_gate_held();
@@ -334,7 +336,7 @@ fn main() {
                 if was_gated {
                     curve.reset();
                     was_gated = false;
-                    stale_cleared = false;
+                    target_id = None;
                 }
                 ctrl_telemetry.record_control_idle(ctrl_makcu.is_firing(), ctrl_makcu.is_connected());
                 thread::sleep(Duration::from_millis(4));
@@ -357,10 +359,12 @@ fn main() {
                 next_tick = Instant::now() + tick;
             }
 
-            if !was_gated {
+            let gate_epoch = ctrl_makcu.gate_epoch();
+            if !was_gated || gate_epoch != active_gate_epoch {
                 curve.reset();
                 was_gated = true;
-                stale_cleared = false;
+                active_gate_epoch = gate_epoch;
+                target_id = None;
                 if let Ok(guard) = ctrl_shared.lock()
                     && let Some(snap) = *guard
                 {
@@ -368,22 +372,25 @@ fn main() {
                 }
             }
 
-            let maybe_snap = ctrl_shared.lock().ok().and_then(|g| *g);
-            if let Some(snap) = maybe_snap {
-                if snap.frame_seq > last_seq {
+            if let Some(snap) = ctrl_shared.lock().ok().and_then(|g| *g) {
+                if snap.received_at.elapsed() > Duration::from_millis(180) {
+                    if target_id.take().is_some() {
+                        curve.reset();
+                    }
+                } else if snap.frame_seq != last_seq {
                     last_seq = snap.frame_seq;
-                    stale_cleared = false;
-                    let age_us = snap.captured_at.elapsed().as_micros() as i64;
-                    if age_us <= 240_000 {
-                        if let Err(e) = curve.observe(snap.target, age_us) {
+                    let new_id = snap.target.map(|(id, _)| id);
+                    if target_id.is_some() && new_id != target_id {
+                        curve.reset();
+                    }
+                    target_id = new_id;
+                    if let Some((_, target)) = snap.target {
+                        let movement = ctrl_makcu.sent_total().since(snap.sent_at_receive);
+                        if let Err(e) = curve.observe(target, movement) {
                             eprintln!("ABCurves observe reset ({e})");
                             curve.reset();
                         }
                     }
-                } else if !stale_cleared && snap.captured_at.elapsed() > Duration::from_millis(180) {
-                    // Clear active target cleanly if PC1/vision stalls >180ms so aim never coasts blindly.
-                    let _ = curve.observe(None, 0);
-                    stale_cleared = true;
                 }
             }
 
@@ -423,14 +430,16 @@ fn main() {
     let epoch = Instant::now();
     let mut gate_was_held = false;
     let mut last_gate_epoch = makcu.gate_epoch();
+    let mut last_frame_counts: Option<SentCounts> = None;
+    let mut frame_seq = 0u64;
 
     while RUNNING.load(Ordering::Relaxed) {
         let Some(meta) = mailbox.take_swap(&mut rgb, Duration::from_millis(50)) else {
             continue;
         };
         let frame_t0 = Instant::now();
-        // Snapshot HID counts right on frame pickup (before GPU inference latency) for accurate CMC seeding.
-        let sent = makcu.take_sent_counts();
+        let received_at = meta.receipt_at.expect("received frame must carry its first packet time");
+        let sent_at_receive = makcu.sent_at(received_at);
 
         let gated = makcu.is_gate_held();
         let cur_epoch = makcu.gate_epoch();
@@ -464,6 +473,9 @@ fn main() {
         } else {
             epoch.elapsed().as_micros() as u64
         };
+        let sent = last_frame_counts
+            .replace(sent_at_receive)
+            .map_or((0, 0), |previous| sent_at_receive.since(previous));
         let aim = memory.update(
             &rgb,
             side,
@@ -475,13 +487,20 @@ fn main() {
             &dets,
         );
 
+        frame_seq += 1;
         let snap = SharedSnapshot {
-            frame_seq: meta.seq,
-            captured_at: meta.receipt_at.unwrap_or_else(Instant::now),
-            target: aim.map(|a| ObservationTarget {
-                error_px: a.error_px,
-                counts_per_px: a.counts_per_px,
-                full_width: a.full_width,
+            frame_seq,
+            received_at,
+            sent_at_receive,
+            target: aim.map(|a| {
+                (
+                    a.track_id,
+                    ObservationTarget {
+                        error_px: a.error_px,
+                        counts_per_px: a.counts_per_px,
+                        full_width: a.full_width,
+                    },
+                )
             }),
         };
         if let Ok(mut guard) = shared.lock() {

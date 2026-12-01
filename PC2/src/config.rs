@@ -54,12 +54,14 @@ pub struct MemoryConfig {
     pub step_up_ms: u64,
     pub max_acquire_px: f32,
     pub init_counts_per_px: f32,
+    pub fixed_counts_per_px: Option<[f32; 2]>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(default)]
 pub struct CurveConfig {
     pub commitment_ms: u32,
+    pub playback_speed: f64,
     pub seed_hfov_deg: f32,
     pub deadband_enter_px: f32,
     pub deadband_exit_px: f32,
@@ -129,6 +131,7 @@ impl Default for MemoryConfig {
             step_up_ms: 175,
             max_acquire_px: 320.0,
             init_counts_per_px: 1.15,
+            fixed_counts_per_px: None,
         }
     }
 }
@@ -137,6 +140,7 @@ impl Default for CurveConfig {
     fn default() -> Self {
         Self {
             commitment_ms: 16,
+            playback_speed: 1.20,
             seed_hfov_deg: 83.0,
             deadband_enter_px: 0.0,
             deadband_exit_px: 0.0,
@@ -246,6 +250,17 @@ impl Config {
         self.detection.infer_threads = self.detection.infer_threads.clamp(1, 16);
         self.memory.history_len = self.memory.history_len.clamp(2, 32);
         self.memory.init_counts_per_px = self.memory.init_counts_per_px.clamp(0.1, 10.0);
+        if let Some(scale) = self.memory.fixed_counts_per_px {
+            assert!(
+                scale.into_iter().all(|axis| axis.is_finite() && axis > 0.0),
+                "fixed_counts_per_px needs positive finite X and Y values"
+            );
+        }
+        assert!(
+            self.curve.playback_speed.is_finite(),
+            "playback_speed must be finite"
+        );
+        self.curve.playback_speed = self.curve.playback_speed.clamp(1.0, 2.0);
         self.curve.commitment_ms = match self.curve.commitment_ms {
             8 | 16 | 32 => self.curve.commitment_ms,
             _ => 16,

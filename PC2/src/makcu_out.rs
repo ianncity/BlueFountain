@@ -1,7 +1,8 @@
 //! 6 Mbaud Medius (MAKCU replacement firmware) USB HID controller with event-driven button gate.
 
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -12,6 +13,48 @@ use medius::{
 
 use crate::config::MakcuConfig;
 
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SentCounts {
+    x: i64,
+    y: i64,
+}
+
+impl SentCounts {
+    pub fn since(self, earlier: Self) -> (i32, i32) {
+        ((self.x - earlier.x) as i32, (self.y - earlier.y) as i32)
+    }
+}
+
+struct SentHistory {
+    total: SentCounts,
+    moves: VecDeque<(Instant, SentCounts)>,
+}
+
+impl SentHistory {
+    fn record(&mut self, at: Instant, dx: i16, dy: i16) {
+        self.total.x += i64::from(dx);
+        self.total.y += i64::from(dy);
+        self.moves.push_back((at, self.total));
+        // Retain one older entry as the baseline for the one-second history window.
+        while self
+            .moves
+            .get(1)
+            .is_some_and(|(time, _)| at.duration_since(*time) > Duration::from_secs(1))
+        {
+            self.moves.pop_front();
+        }
+    }
+
+    fn at(&self, time: Instant) -> SentCounts {
+        let end = self.moves.partition_point(|(at, _)| *at <= time);
+        if end == 0 {
+            SentCounts::default()
+        } else {
+            self.moves[end - 1].1
+        }
+    }
+}
+
 /// Thread-safe handle to the Medius serial bridge on PC2.
 pub struct MakcuBridge {
     device: Arc<Device>,
@@ -21,8 +64,7 @@ pub struct MakcuBridge {
     gate_epoch: Arc<AtomicU64>,
     left_pressed: Arc<AtomicBool>,
     connected: Arc<AtomicBool>,
-    sent_dx: Arc<AtomicI32>,
-    sent_dy: Arc<AtomicI32>,
+    sent: Mutex<SentHistory>,
     _watcher_stop: Arc<AtomicBool>,
     _closer: Option<StreamCloser>,
 }
@@ -83,8 +125,10 @@ impl MakcuBridge {
             gate_epoch,
             left_pressed,
             connected,
-            sent_dx: Arc::new(AtomicI32::new(0)),
-            sent_dy: Arc::new(AtomicI32::new(0)),
+            sent: Mutex::new(SentHistory {
+                total: SentCounts::default(),
+                moves: VecDeque::with_capacity(1024),
+            }),
             _watcher_stop: stop,
             _closer: Some(closer),
         })
@@ -127,20 +171,18 @@ impl MakcuBridge {
         let cx = dx.clamp(-32767, 32767) as i16;
         let cy = dy.clamp(-32767, 32767) as i16;
         if self.device.move_rel(cx, cy).is_ok() {
-            self.sent_dx.fetch_add(i32::from(cx), Ordering::Relaxed);
-            self.sent_dy.fetch_add(i32::from(cy), Ordering::Relaxed);
+            self.sent.lock().unwrap().record(Instant::now(), cx, cy);
         } else {
             self.connected.store(false, Ordering::Relaxed);
         }
     }
 
-    /// Atomically swaps out accumulated sent `(dx, dy)` counts since the last frame.
-    #[inline]
-    pub fn take_sent_counts(&self) -> (i32, i32) {
-        (
-            self.sent_dx.swap(0, Ordering::Relaxed),
-            self.sent_dy.swap(0, Ordering::Relaxed),
-        )
+    pub fn sent_at(&self, time: Instant) -> SentCounts {
+        self.sent.lock().unwrap().at(time)
+    }
+
+    pub fn sent_total(&self) -> SentCounts {
+        self.sent.lock().unwrap().total
     }
 }
 
@@ -309,6 +351,24 @@ fn parse_button(name: &str) -> Button {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn frame_motion_uses_only_counts_sent_by_frame_time() {
+        let now = Instant::now();
+        let mut sent = SentHistory {
+            total: SentCounts::default(),
+            moves: VecDeque::new(),
+        };
+        sent.record(now + Duration::from_millis(2), 9, -6);
+        sent.record(now + Duration::from_millis(8), -3, 4);
+        let first = sent.at(now + Duration::from_millis(1));
+        let second = sent.at(now + Duration::from_millis(5));
+        assert_eq!(second.since(first), (9, -6));
+        assert_eq!(sent.total.since(second), (-3, 4));
+
+        sent.record(now + Duration::from_secs(2), 2, 2);
+        assert_eq!(sent.at(now + Duration::from_millis(1950)).since(first), (6, -2));
+    }
 
     #[test]
     fn parse_button_variants() {

@@ -33,7 +33,7 @@ pub const TOTAL_CLASSES: usize = 6;
 
 const MAX_DETECTIONS: usize = 300;
 const NMS_IOU_THRESHOLD: f32 = 0.70;
-const ALIBI_SUPPRESS_IOU: f32 = 0.45;
+const ALIBI_PART_COVERAGE: f32 = 0.60;
 
 /// Raw class detection kept after NMS.
 #[derive(Clone, Copy, Debug)]
@@ -925,10 +925,15 @@ pub fn postprocess(parts: &mut Vec<PartDet>) -> FrameDetections {
     for &p in parts.iter() {
         match p.kind {
             HEAD | TORSO | LEGS => {
-                // If an alibi decoy box strongly overlaps this part with comparable/higher score, skip it.
-                let is_decoy = alibis
-                    .iter()
-                    .any(|a| a.score >= p.score * 0.85 && a.box_.iou(p.box_) >= ALIBI_SUPPRESS_IOU);
+                // A whole-decoy box can contain a small, high-confidence head or leg.
+                let is_decoy = alibis.iter().any(|a| {
+                    let decoy = a.box_;
+                    let part = p.box_;
+                    let w = (part.x + part.w).min(decoy.x + decoy.w) - part.x.max(decoy.x);
+                    let h = (part.y + part.h).min(decoy.y + decoy.h) - part.y.max(decoy.y);
+                    decoy.contains(part.center())
+                        && w.max(0.0) * h.max(0.0) >= part.w * part.h * ALIBI_PART_COVERAGE
+                });
                 if !is_decoy {
                     body_parts.push(p);
                 }
@@ -1162,19 +1167,24 @@ mod tests {
             part(HEAD, 350.0, 200.0, 20.0, 20.0, 0.85),
             part(TORSO, 342.0, 222.0, 36.0, 50.0, 0.90),
             part(LEGS, 344.0, 272.0, 32.0, 55.0, 0.80),
-            // Alibi decoy overlapping a spurious torso prediction
-            part(ALIBI, 100.0, 210.0, 42.0, 100.0, 0.88),
-            part(TORSO, 102.0, 215.0, 38.0, 60.0, 0.45),
+            // Whole Alibi decoy with small body-part predictions that score higher.
+            part(ALIBI, 100.0, 195.0, 42.0, 135.0, 0.50),
+            part(HEAD, 115.0, 202.0, 12.0, 15.0, 0.92),
+            part(TORSO, 103.0, 218.0, 34.0, 51.0, 0.95),
+            part(LEGS, 111.0, 270.0, 16.0, 50.0, 0.89),
+            // Adjacent head overlaps the edge of the decoy, but belongs to a real player.
+            part(HEAD, 136.0, 202.0, 18.0, 15.0, 0.77),
             // Kill marker and dead body
             part(KILL, 355.0, 355.0, 26.0, 26.0, 0.72),
             part(DEAD, 500.0, 320.0, 70.0, 40.0, 0.77),
         ];
 
         let res = postprocess(&mut parts);
-        assert_eq!(res.bodies.len(), 1);
-        assert!(res.bodies[0].head.is_some());
-        assert!(res.bodies[0].torso.is_some());
-        assert_eq!(res.bodies[0].legs_count, 1);
+        assert_eq!(res.bodies.len(), 2);
+        let enemy = res.bodies.iter().find(|body| body.torso.is_some()).unwrap();
+        assert!(enemy.head.is_some());
+        assert_eq!(enemy.legs_count, 1);
+        assert!(res.bodies.iter().any(|body| body.bounds.x == 136.0));
         assert_eq!(res.kill_markers.len(), 1);
         assert_eq!(res.dead_bodies.len(), 1);
     }

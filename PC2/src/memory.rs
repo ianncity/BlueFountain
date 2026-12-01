@@ -239,7 +239,9 @@ impl TemporalMemory {
         det_cfg: DetectionConfig,
         curve_cfg: CurveConfig,
     ) -> Self {
-        let init_cpp = mem_cfg.init_counts_per_px;
+        let [cpp_x, cpp_y] = mem_cfg
+            .fixed_counts_per_px
+            .unwrap_or([mem_cfg.init_counts_per_px; 2]);
         Self {
             side: side as f32,
             mem_cfg,
@@ -259,8 +261,8 @@ impl TemporalMemory {
             has_prev_grid: false,
             prev_ts_us: 0,
             last_wall_at: None,
-            cpp_x: init_cpp,
-            cpp_y: init_cpp,
+            cpp_x,
+            cpp_y,
         }
     }
 
@@ -354,7 +356,11 @@ impl TemporalMemory {
         let manual_mag = (manual_aim.x * manual_aim.x + manual_aim.y * manual_aim.y).sqrt();
 
         // 2. Freeze adaptive calibration while firing (recoil shake) or during large manual flicks.
-        if pan_confident && !is_firing && manual_mag < 16.0 {
+        if self.mem_cfg.fixed_counts_per_px.is_none()
+            && pan_confident
+            && !is_firing
+            && manual_mag < 16.0
+        {
             self.adapt_counts_per_pixel(sent_counts_since_last, (pan_x, pan_y));
         }
 
