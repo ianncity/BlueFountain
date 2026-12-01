@@ -33,6 +33,8 @@ pub const TOTAL_CLASSES: usize = 6;
 
 const MAX_DETECTIONS: usize = 300;
 const NMS_IOU_THRESHOLD: f32 = 0.70;
+const ALIBI_SUPPRESS_IOU: f32 = 0.45;
+const ALIBI_CONTAINMENT_CONF: f32 = 0.55;
 const ALIBI_PART_COVERAGE: f32 = 0.60;
 
 /// Raw class detection kept after NMS.
@@ -925,14 +927,23 @@ pub fn postprocess(parts: &mut Vec<PartDet>) -> FrameDetections {
     for &p in parts.iter() {
         match p.kind {
             HEAD | TORSO | LEGS => {
-                // A whole-decoy box can contain a small, high-confidence head or leg.
                 let is_decoy = alibis.iter().any(|a| {
+                    if a.score < p.score * 0.85 {
+                        return false;
+                    }
                     let decoy = a.box_;
                     let part = p.box_;
+                    if decoy.iou(part) >= ALIBI_SUPPRESS_IOU {
+                        return true;
+                    }
+                    // The containment rule reaches small parts anywhere inside a decoy.
+                    // Require stronger evidence before applying it to a full-body box.
+                    if a.score < ALIBI_CONTAINMENT_CONF || !decoy.contains(part.center()) {
+                        return false;
+                    }
                     let w = (part.x + part.w).min(decoy.x + decoy.w) - part.x.max(decoy.x);
                     let h = (part.y + part.h).min(decoy.y + decoy.h) - part.y.max(decoy.y);
-                    decoy.contains(part.center())
-                        && w.max(0.0) * h.max(0.0) >= part.w * part.h * ALIBI_PART_COVERAGE
+                    w.max(0.0) * h.max(0.0) >= part.w * part.h * ALIBI_PART_COVERAGE
                 });
                 if !is_decoy {
                     body_parts.push(p);
@@ -1167,8 +1178,8 @@ mod tests {
             part(HEAD, 350.0, 200.0, 20.0, 20.0, 0.85),
             part(TORSO, 342.0, 222.0, 36.0, 50.0, 0.90),
             part(LEGS, 344.0, 272.0, 32.0, 55.0, 0.80),
-            // Whole Alibi decoy with small body-part predictions that score higher.
-            part(ALIBI, 100.0, 195.0, 42.0, 135.0, 0.50),
+            // Whole Alibi decoy with small, overlapping body-part predictions.
+            part(ALIBI, 100.0, 195.0, 42.0, 135.0, 0.84),
             part(HEAD, 115.0, 202.0, 12.0, 15.0, 0.92),
             part(TORSO, 103.0, 218.0, 34.0, 51.0, 0.95),
             part(LEGS, 111.0, 270.0, 16.0, 50.0, 0.89),
@@ -1187,6 +1198,35 @@ mod tests {
         assert!(res.bodies.iter().any(|body| body.bounds.x == 136.0));
         assert_eq!(res.kill_markers.len(), 1);
         assert_eq!(res.dead_bodies.len(), 1);
+    }
+
+    #[test]
+    fn weak_alibi_predictions_keep_player_parts_and_a_trackable_body() {
+        let mut parts = vec![
+            // This covers the whole operator but is weaker than the confident part detections.
+            part(ALIBI, 340.0, 205.0, 60.0, 145.0, 0.60),
+            part(HEAD, 358.0, 210.0, 20.0, 20.0, 0.89),
+            part(TORSO, 348.0, 232.0, 40.0, 50.0, 0.94),
+            // Both scores pass the detector's gate, but this large Alibi prediction
+            // is too uncertain to suppress the visible leg by containment alone.
+            part(ALIBI, 337.0, 200.0, 66.0, 150.0, 0.41),
+            part(LEGS, 350.0, 284.0, 38.0, 55.0, 0.76),
+            part(ALIBI, 407.0, 202.0, 52.0, 150.0, 0.40),
+            part(HEAD, 425.0, 207.0, 15.0, 18.0, 0.43),
+        ];
+        let dets = postprocess(&mut parts);
+        assert_eq!(dets.bodies.len(), 2);
+        let player = dets.bodies.iter().find(|body| body.torso.is_some()).unwrap();
+        assert!(player.head.is_some());
+        assert_eq!(player.legs_count, 1);
+
+        let mut memory = crate::memory::TemporalMemory::new(
+            736,
+            crate::config::MemoryConfig::default(),
+            DetectionConfig::default(),
+            crate::config::CurveConfig::default(),
+        );
+        assert!(memory.update(&[], 736, 1, 2560, 1440, (0, 0), false, &dets).is_some());
     }
 
     #[test]
