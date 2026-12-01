@@ -31,7 +31,7 @@ windows = { version = "0.62", features = [
 
 [target.'cfg(not(windows))'.dependencies]
 libc = "0.2"
-ort = { version = "2.0.0-rc.15", default-features = false, features = ["std", "ndarray", "api-27", "load-dynamic", "webgpu"] }
+ort = { version = "2.0.0-rc.15", default-features = false, features = ["std", "ndarray", "api-27", "load-dynamic", "webgpu", "xnnpack"] }
 
 [profile.release]
 opt-level = 3
