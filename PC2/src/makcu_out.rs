@@ -1,86 +1,105 @@
-//! 4 Mbaud MAKCU USB HID controller with event-driven button gate and auto-reconnect.
+//! 6 Mbaud Medius (MAKCU replacement firmware) USB HID controller with event-driven button gate.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use makcu::crossbeam_channel::Receiver;
-use makcu::{Button, ButtonMask, ConnectionState, Device, DeviceConfig};
+use medius::{
+    Blanket, Button, CatchFilter, Class, Device, DeviceKind, Direction, Input, InputStream,
+    LOCK_SCALE_PASS, StreamCloser, Usage, find_medius,
+};
 
 use crate::config::MakcuConfig;
 
-/// Thread-safe handle to the MAKCU serial bridge on PC2.
+/// Thread-safe handle to the Medius serial bridge on PC2.
 pub struct MakcuBridge {
     device: Arc<Device>,
+    port_name: String,
+    summary: String,
     gate_pressed: Arc<AtomicBool>,
     gate_epoch: Arc<AtomicU64>,
     left_pressed: Arc<AtomicBool>,
+    connected: Arc<AtomicBool>,
     sent_dx: Arc<AtomicI32>,
     sent_dy: Arc<AtomicI32>,
     _watcher_stop: Arc<AtomicBool>,
+    _closer: Option<StreamCloser>,
 }
 
 impl MakcuBridge {
-    /// Connects to MAKCU at 4 Mbaud (auto-detect or explicit `COMx`) and subscribes to button events.
+    /// Connects to a Medius-flashed MAKCU box, configures optional passthrough scale/poll rate,
+    /// and subscribes to native mouse button events.
     pub fn connect(cfg: &MakcuConfig) -> Result<Self, String> {
-        let port = if cfg.port.eq_ignore_ascii_case("auto") || cfg.port.trim().is_empty() {
-            None
-        } else {
-            Some(cfg.port.trim().to_owned())
-        };
-        let gate_btn = parse_button(&cfg.gate_button);
-
+        let port_name = resolve_port_path(&cfg.port)?;
         let dev = Arc::new(
-            Device::with_config(DeviceConfig {
-                port,
-                try_4m_first: true,
-                command_timeout: Duration::from_millis(250),
-                reconnect: true,
-                reconnect_backoff: Duration::from_millis(150),
-                fire_and_forget: true,
-            })
-            .map_err(|e| format!("MAKCU connect failed: {e}"))?,
+            Device::open(&port_name).map_err(|e| format!("Medius open {port_name} failed: {e}"))?,
         );
 
-        let _ = dev.enable_button_stream();
-        let btn_rx = dev.button_events();
-        let conn_rx = dev.connection_events();
-        let initial_pressed = dev.button_state(gate_btn).unwrap_or(false);
-        let initial_left = dev.button_state(Button::Left).unwrap_or(false);
+        let gate_btn = parse_button(&cfg.gate_button);
+        let mouse_scale = cfg.mouse_scale.clamp(1, 255);
+        let force_poll_hz = cfg.force_poll_hz.min(1000);
 
-        let gate_pressed = Arc::new(AtomicBool::new(initial_pressed));
+        if force_poll_hz > 0 {
+            apply_forced_poll_rate(&dev, force_poll_hz)?;
+        }
+
+        if mouse_scale != LOCK_SCALE_PASS {
+            dev.scale_all(Blanket::Aim, Direction::Both, mouse_scale)
+                .map_err(|e| format!("Medius mouse_scale ({mouse_scale}%) failed: {e}"))?;
+        } else {
+            let _ = dev.unlock_all(Blanket::Aim, Direction::Both);
+        }
+
+        let summary = build_summary(&dev, mouse_scale);
+
+        let stream = dev
+            .input_events([CatchFilter::watch_class(Class::Button)])
+            .map_err(|e| format!("Medius button catch failed: {e}"))?;
+        let closer = stream.closer();
+
+        let gate_pressed = Arc::new(AtomicBool::new(false));
         let gate_epoch = Arc::new(AtomicU64::new(0));
-        let left_pressed = Arc::new(AtomicBool::new(initial_left));
+        let left_pressed = Arc::new(AtomicBool::new(false));
+        let connected = Arc::new(AtomicBool::new(true));
         let stop = Arc::new(AtomicBool::new(false));
+
         spawn_button_watcher(
             Arc::clone(&dev),
             gate_btn,
             Arc::clone(&gate_pressed),
             Arc::clone(&gate_epoch),
             Arc::clone(&left_pressed),
+            Arc::clone(&connected),
             Arc::clone(&stop),
-            btn_rx,
-            conn_rx,
+            stream,
         );
 
         Ok(Self {
             device: dev,
+            port_name,
+            summary,
             gate_pressed,
             gate_epoch,
             left_pressed,
+            connected,
             sent_dx: Arc::new(AtomicI32::new(0)),
             sent_dy: Arc::new(AtomicI32::new(0)),
             _watcher_stop: stop,
+            _closer: Some(closer),
         })
     }
 
-    pub fn port_name(&self) -> String {
-        self.device.port_name()
+    pub fn port_name(&self) -> &str {
+        &self.port_name
+    }
+
+    pub fn summary(&self) -> &str {
+        &self.summary
     }
 
     pub fn is_connected(&self) -> bool {
-        self.device.is_connected()
+        self.connected.load(Ordering::Relaxed)
     }
 
     #[inline]
@@ -100,16 +119,18 @@ impl MakcuBridge {
         self.left_pressed.load(Ordering::Relaxed)
     }
 
-    /// Emits a non-blocking fire-and-forget relative HID movement `(dx, dy)` over 4 Mbaud serial.
+    /// Emits a fire-and-forget relative HID movement `(dx, dy)` over Medius 6 Mbaud serial.
     pub fn move_xy(&self, dx: i32, dy: i32) {
         if dx == 0 && dy == 0 {
             return;
         }
-        let cx = dx.clamp(-32767, 32767);
-        let cy = dy.clamp(-32767, 32767);
-        if self.device.ff().move_xy(cx, cy).is_ok() {
-            self.sent_dx.fetch_add(cx, Ordering::Relaxed);
-            self.sent_dy.fetch_add(cy, Ordering::Relaxed);
+        let cx = dx.clamp(-32767, 32767) as i16;
+        let cy = dy.clamp(-32767, 32767) as i16;
+        if self.device.move_rel(cx, cy).is_ok() {
+            self.sent_dx.fetch_add(i32::from(cx), Ordering::Relaxed);
+            self.sent_dy.fetch_add(i32::from(cy), Ordering::Relaxed);
+        } else {
+            self.connected.store(false, Ordering::Relaxed);
         }
     }
 
@@ -126,34 +147,84 @@ impl MakcuBridge {
 impl Drop for MakcuBridge {
     fn drop(&mut self) {
         self._watcher_stop.store(true, Ordering::Relaxed);
-        let _ = self.device.disable_button_stream();
-        self.device.disconnect();
+        if let Some(closer) = self._closer.take() {
+            closer.close();
+        }
+        let _ = self.device.reset();
     }
 }
 
-fn sync_stream_state(
-    device: &Device,
-    gate_btn: Button,
-    gate_pressed: &AtomicBool,
-    gate_epoch: &AtomicU64,
-    left_pressed: &AtomicBool,
-    force: bool,
-) {
-    if !device.is_connected() {
-        return;
+fn resolve_port_path(port_cfg: &str) -> Result<String, String> {
+    if !port_cfg.eq_ignore_ascii_case("auto") && !port_cfg.trim().is_empty() {
+        return Ok(port_cfg.trim().to_owned());
     }
-    if force || !device.button_stream_state().unwrap_or(true) {
-        let _ = device.enable_button_stream();
-        if let Ok(state) = device.button_state(gate_btn) {
-            let prev = gate_pressed.swap(state, Ordering::Relaxed);
-            if prev != state {
-                gate_epoch.fetch_add(1, Ordering::Relaxed);
+    let boxes = Device::list();
+    if let Some(mouse_box) = boxes
+        .iter()
+        .find(|b| b.device.as_ref().is_some_and(|d| d.kind == DeviceKind::Mouse))
+        .or_else(|| boxes.first())
+    {
+        return Ok(mouse_box.port.path.clone());
+    }
+    if let Some(port) = find_medius().into_iter().next() {
+        return Ok(port.path);
+    }
+    Err("no Medius device found (check USB2 CH343 connection)".to_owned())
+}
+
+fn apply_forced_poll_rate(dev: &Device, force_poll_hz: u16) -> Result<(), String> {
+    let imp = dev
+        .query_imperfect()
+        .map_err(|e| format!("Medius query_imperfect failed: {e}"))?;
+    let emit = dev
+        .query_emit_pace()
+        .map_err(|e| format!("Medius query_emit_pace failed: {e}"))?;
+
+    let mut recloned = false;
+    if !imp.allowed {
+        dev.allow_imperfect_clones(true)
+            .map_err(|e| format!("Medius allow_imperfect_clones failed: {e}"))?;
+        recloned = true;
+    }
+    if emit.force_hz != Some(force_poll_hz) {
+        dev.set_emit_pace(emit.mode, Some(force_poll_hz))
+            .map_err(|e| format!("Medius set_emit_pace(force_hz={force_poll_hz}) failed: {e}"))?;
+        recloned = true;
+    }
+
+    if recloned {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(150));
+            if let Ok(h) = dev.query_health()
+                && h.clone_configured
+            {
+                break;
             }
         }
-        if let Ok(left) = device.button_state(Button::Left) {
-            left_pressed.store(left, Ordering::Relaxed);
-        }
     }
+    Ok(())
+}
+
+fn build_summary(dev: &Device, mouse_scale: i16) -> String {
+    let ver_str = dev
+        .query_version()
+        .map_or_else(|_| "fw ?".to_owned(), |v| v.to_string());
+    let clone_str = match dev.device_info() {
+        Ok(info) if info.is_cloned() => format!("{info}"),
+        _ => "uncloned".to_owned(),
+    };
+    let rate_str = match dev.query_rate() {
+        Ok(r) if r.poll_period_us > 0 => {
+            let clone_hz = (1_000_000.0 / f64::from(r.poll_period_us)).round() as u32;
+            match r.native_hz() {
+                Some(nhz) => format!("poll {clone_hz}Hz (native {nhz:.0}Hz)"),
+                None => format!("poll {clone_hz}Hz"),
+            }
+        }
+        _ => "poll ?".to_owned(),
+    };
+    format!("Medius {ver_str}, {clone_str}, {rate_str}, scale {mouse_scale}%")
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -163,49 +234,88 @@ fn spawn_button_watcher(
     gate_pressed: Arc<AtomicBool>,
     gate_epoch: Arc<AtomicU64>,
     left_pressed: Arc<AtomicBool>,
+    connected: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
-    btn_rx: Receiver<ButtonMask>,
-    conn_rx: Receiver<ConnectionState>,
+    stream: InputStream,
 ) {
+    let gate_usage = Usage::from(gate_btn);
+    let left_usage = Usage::from(Button::LEFT);
     thread::spawn(move || {
         let mut last_health = Instant::now();
         while !stop.load(Ordering::Relaxed) {
-            if let Ok(mask) = btn_rx.recv_timeout(Duration::from_millis(25)) {
-                let held = mask.is_pressed(gate_btn);
-                let prev = gate_pressed.swap(held, Ordering::Relaxed);
-                if prev != held {
-                    gate_epoch.fetch_add(1, Ordering::Relaxed);
-                }
-                left_pressed.store(mask.left(), Ordering::Relaxed);
-            }
-            while let Ok(state) = conn_rx.try_recv() {
-                match state {
-                    ConnectionState::Connected => {
-                        sync_stream_state(&device, gate_btn, &gate_pressed, &gate_epoch, &left_pressed, true);
-                        last_health = Instant::now();
-                    }
-                    _ => {
-                        if gate_pressed.swap(false, Ordering::Relaxed) {
+            if let Some(ev) = stream.recv_timeout(Duration::from_millis(25)) {
+                match ev.input {
+                    Input::Press(u) => {
+                        if u == gate_usage && !gate_pressed.swap(true, Ordering::Relaxed) {
                             gate_epoch.fetch_add(1, Ordering::Relaxed);
                         }
-                        left_pressed.store(false, Ordering::Relaxed);
+                        if u == left_usage {
+                            left_pressed.store(true, Ordering::Relaxed);
+                        }
                     }
+                    Input::Release(u) => {
+                        if u == gate_usage && gate_pressed.swap(false, Ordering::Relaxed) {
+                            gate_epoch.fetch_add(1, Ordering::Relaxed);
+                        }
+                        if u == left_usage {
+                            left_pressed.store(false, Ordering::Relaxed);
+                        }
+                    }
+                    Input::Motion { .. } => {}
                 }
             }
-            if last_health.elapsed() >= Duration::from_secs(2) {
-                sync_stream_state(&device, gate_btn, &gate_pressed, &gate_epoch, &left_pressed, false);
+
+            if !stream.is_connected() {
+                connected.store(false, Ordering::Relaxed);
+                clear_buttons(&gate_pressed, &gate_epoch, &left_pressed);
+                break;
+            }
+
+            if last_health.elapsed() >= Duration::from_secs(1) {
+                let ok = device
+                    .query_health()
+                    .is_ok_and(|h| h.link_up && h.clone_configured && h.mouse_attached);
+                connected.store(ok, Ordering::Relaxed);
+                if !ok {
+                    clear_buttons(&gate_pressed, &gate_epoch, &left_pressed);
+                }
                 last_health = Instant::now();
             }
         }
     });
 }
 
+fn clear_buttons(gate_pressed: &AtomicBool, gate_epoch: &AtomicU64, left_pressed: &AtomicBool) {
+    if gate_pressed.swap(false, Ordering::Relaxed) {
+        gate_epoch.fetch_add(1, Ordering::Relaxed);
+    }
+    left_pressed.store(false, Ordering::Relaxed);
+}
+
 fn parse_button(name: &str) -> Button {
     match name.trim().to_ascii_lowercase().as_str() {
-        "left" => Button::Left,
-        "middle" => Button::Middle,
-        "side1" | "x1" => Button::Side1,
-        "side2" | "x2" => Button::Side2,
-        _ => Button::Right,
+        "left" => Button::LEFT,
+        "middle" => Button::MIDDLE,
+        "side1" | "x1" => Button::SIDE1,
+        "side2" | "x2" => Button::SIDE2,
+        _ => Button::RIGHT,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_button_variants() {
+        assert_eq!(parse_button("left"), Button::LEFT);
+        assert_eq!(parse_button("LEFT"), Button::LEFT);
+        assert_eq!(parse_button(" middle "), Button::MIDDLE);
+        assert_eq!(parse_button("side1"), Button::SIDE1);
+        assert_eq!(parse_button("X1"), Button::SIDE1);
+        assert_eq!(parse_button("side2"), Button::SIDE2);
+        assert_eq!(parse_button("x2"), Button::SIDE2);
+        assert_eq!(parse_button("right"), Button::RIGHT);
+        assert_eq!(parse_button("unknown"), Button::RIGHT);
     }
 }

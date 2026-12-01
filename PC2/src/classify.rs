@@ -1,13 +1,15 @@
-//! GPU-accelerated ONNX YOLO26 inference (DirectML on Windows; auto-selected WebGPU/Vulkan,
-//! XNNPACK, or multi-threaded CPU on Linux), 6-class NMS, hysteresis thresholding, and body grouping.
+//! GPU-accelerated ONNX YOLO26 inference (DirectML on Windows; auto-selected OpenVINO GPU/CPU,
+//! WebGPU/Vulkan, XNNPACK, or multi-threaded CPU on Linux) with optional FP16 GPU routing and
+//! bilinear 640x640 downscale, 6-class NMS, hysteresis thresholding, and body grouping.
 
 #[cfg(not(windows))]
 use std::num::NonZeroUsize;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 #[cfg(not(windows))]
 use std::time::Instant;
 
+use half::f16;
 use ort::environment::Environment;
 #[cfg(windows)]
 use ort::ep::directml::PerformancePreference;
@@ -15,9 +17,10 @@ use ort::ep::directml::PerformancePreference;
 use ort::ep::webgpu::{BufferCacheMode, DawnBackendType, ValidationMode};
 use ort::session::Session;
 use ort::session::builder::{GraphOptimizationLevel, SessionBuilder};
-use ort::value::TensorRef;
+use ort::value::{TensorElementType, TensorRef};
 
-use crate::config::DetectionConfig;
+use crate::config::{ConditioningConfig, DetectionConfig};
+use crate::grade::{AxisSample, GradeWorkspace, build_axis_lut, prepare_nchw};
 use crate::types::Rect;
 
 pub const HEAD: usize = 0;
@@ -96,14 +99,98 @@ impl ThresholdGate {
     }
 }
 
-/// Reusable ONNX Runtime detector with pre-allocated NCHW planar input buffer & LUT.
+fn fp16_model_candidate(model_path: &Path) -> Option<PathBuf> {
+    let stem = model_path.file_stem()?.to_str()?;
+    if stem.ends_with("_fp16") || stem.ends_with("_fp16_f16") {
+        return None;
+    }
+    let ext = model_path
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("onnx");
+    let cand = model_path.with_file_name(format!("{stem}_fp16.{ext}"));
+    cand.is_file().then_some(cand)
+}
+
+fn f16_io_model_candidate(model_path: &Path) -> Option<PathBuf> {
+    let stem = model_path.file_stem()?.to_str()?;
+    if stem.ends_with("_f16") {
+        return None;
+    }
+    let ext = model_path
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("onnx");
+    let f16_stem = if stem.ends_with("_fp16") {
+        format!("{stem}_f16")
+    } else {
+        format!("{stem}_fp16_f16")
+    };
+    let cand = model_path.with_file_name(format!("{f16_stem}.{ext}"));
+    cand.is_file().then_some(cand)
+}
+
+fn gpu_candidate_models(model_path: &Path) -> Vec<(PathBuf, &'static str)> {
+    let mut out = Vec::with_capacity(3);
+    if let Some(f16_io) = f16_io_model_candidate(model_path) {
+        out.push((f16_io, "FP16-IO"));
+    }
+    if let Some(fp16) = fp16_model_candidate(model_path) {
+        out.push((fp16, "FP16"));
+    }
+    let stem = model_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("");
+    let tag = if stem.ends_with("_f16") {
+        "FP16-IO"
+    } else if stem.ends_with("_fp16") {
+        "FP16"
+    } else {
+        "FP32"
+    };
+    out.push((model_path.to_path_buf(), tag));
+    out
+}
+
+fn inspect_model_io(session: &Session, fallback: usize) -> (usize, bool, bool) {
+    let mut side = fallback;
+    let mut in_f16 = false;
+    if let Some(ort::value::ValueType::Tensor { ty, shape, .. }) =
+        session.inputs().first().map(|o| o.dtype())
+    {
+        if *ty == TensorElementType::Float16 {
+            in_f16 = true;
+        }
+        if shape.len() == 4 && shape[2] > 0 && shape[2] == shape[3] {
+            side = shape[2] as usize;
+        }
+    }
+    let out_f16 = matches!(
+        session.outputs().first().map(|o| o.dtype()),
+        Some(ort::value::ValueType::Tensor { ty: TensorElementType::Float16, .. })
+    );
+    (side, in_f16, out_f16)
+}
+
+enum InputStorage {
+    F32 { buf: Vec<f32>, lut: [f32; 256] },
+    F16 { buf: Vec<f16>, lut: [f16; 256] },
+}
+
+/// Reusable ONNX Runtime detector supporting native Float16 and Float32 model I/O, LUT
+/// normalization, fused bilinear/graded preprocessing, and 6-class body grouping.
 pub struct Detector {
     session: Session,
     backend: &'static str,
     probe_note: String,
-    side: usize,
-    input: Vec<f32>,
-    norm_lut: [f32; 256],
+    frame_side: usize,
+    model_side: usize,
+    output_is_f16: bool,
+    x_lut: Vec<AxisSample>,
+    y_lut: Vec<AxisSample>,
+    input: InputStorage,
+    fallback_ws: GradeWorkspace,
     parts: Vec<PartDet>,
     gate: ThresholdGate,
 }
@@ -266,20 +353,49 @@ fn make_detector(
     session: Session,
     backend: &'static str,
     probe_note: String,
-    side: usize,
+    frame_side: usize,
     cfg: &DetectionConfig,
 ) -> Detector {
-    let mut norm_lut = [0.0f32; 256];
-    for (i, slot) in norm_lut.iter_mut().enumerate() {
-        *slot = i as f32 / 255.0;
-    }
+    let (model_side, input_is_f16, output_is_f16) = inspect_model_io(&session, frame_side);
+    let (x_lut, y_lut) = if frame_side == model_side {
+        (Vec::new(), Vec::new())
+    } else {
+        (
+            build_axis_lut(frame_side, model_side),
+            build_axis_lut(frame_side, model_side),
+        )
+    };
+    let len = 3 * model_side * model_side;
+    let input = if input_is_f16 {
+        let mut lut = [f16::ZERO; 256];
+        for (i, slot) in lut.iter_mut().enumerate() {
+            *slot = f16::from_f32(i as f32 / 255.0);
+        }
+        InputStorage::F16 {
+            buf: vec![f16::ZERO; len],
+            lut,
+        }
+    } else {
+        let mut lut = [0.0f32; 256];
+        for (i, slot) in lut.iter_mut().enumerate() {
+            *slot = i as f32 / 255.0;
+        }
+        InputStorage::F32 {
+            buf: vec![0.0f32; len],
+            lut,
+        }
+    };
     Detector {
         session,
         backend,
         probe_note,
-        side,
-        input: vec![0.0f32; 3 * side * side],
-        norm_lut,
+        frame_side,
+        model_side,
+        output_is_f16,
+        x_lut,
+        y_lut,
+        input,
+        fallback_ws: GradeWorkspace::new(frame_side),
         parts: Vec::with_capacity(128),
         gate: ThresholdGate::new(cfg.base_conf, cfg.relaxed_conf, cfg.relax_frames),
     }
@@ -292,11 +408,12 @@ fn warmup_and_measure_us(
     warmups: usize,
     cfg: &DetectionConfig,
 ) -> Result<u64, String> {
+    let side = det.frame_side;
     for _ in 0..warmups {
-        let _ = det.detect(warmup, det.side)?;
+        let _ = det.detect(warmup, side)?;
     }
     let t0 = Instant::now();
-    let _ = det.detect(warmup, det.side)?;
+    let _ = det.detect(warmup, side)?;
     let elapsed_us = t0.elapsed().as_micros().max(1) as u64;
     det.gate = ThresholdGate::new(cfg.base_conf, cfg.relaxed_conf, cfg.relax_frames);
     Ok(elapsed_us)
@@ -310,6 +427,12 @@ fn ov_cache_path() -> String {
         .unwrap_or_else(|| std::path::PathBuf::from("ov_cache"))
         .to_string_lossy()
         .into_owned()
+}
+
+#[cfg(not(windows))]
+fn short_probe_err(e: &str) -> &str {
+    let line = e.lines().next().unwrap_or(e).trim();
+    line.rsplit(": ").next().unwrap_or(line)
 }
 
 #[cfg(not(windows))]
@@ -343,38 +466,59 @@ fn open_best_linux_detector(
     if using_ov {
         let cache = ov_cache_path();
         let _ = std::fs::create_dir_all(&cache);
-        let gpu_ep = ort::ep::OpenVINO::default()
-            .with_device_type("GPU")
-            .with_precision("FP16")
-            .with_opencl_throttling(false)
-            .with_cache_dir(&cache)
-            .build();
-        match build_base_session(env, cpu_threads)
-            .and_then(|b| b.with_execution_providers([gpu_ep]).map_err(|e| format!("{e}")))
-            .and_then(|mut b| b.commit_from_file(model_path).map_err(|e| format!("{e}")))
-        {
-            Ok(session) => {
-                let mut det = make_detector(session, "OpenVINO GPU", String::new(), side, cfg);
-                match warmup_and_measure_us(&mut det, &warmup, 2, cfg) {
-                    Ok(us) => {
-                        notes.push(format!("OV-GPU {:.1}ms", us as f64 / 1000.0));
-                        let summary = notes.join(" | ");
-                        det.probe_note = summary.clone();
-                        if us < 25_000 {
-                            return Ok(det);
+        let gpu_models = gpu_candidate_models(model_path);
+        'ov_gpu: for (gpu_model, prec_tag) in &gpu_models {
+            let gpu_ep = ort::ep::OpenVINO::default()
+                .with_device_type("GPU")
+                .with_precision("FP16")
+                .with_opencl_throttling(false)
+                .with_num_streams(1)
+                .with_cache_dir(&cache)
+                .build()
+                .error_on_failure();
+            let ov_lat_cfg = r#"{"GPU":{"PERFORMANCE_HINT":"LATENCY","GPU_ENABLE_LOOP_UNROLLING":"YES","GPU_HOST_TASK_PRIORITY":"HIGH","GPU_QUEUE_PRIORITY":"HIGH"}}"#;
+            match Session::builder(env)
+                .map_err(|e| format!("Session::builder: {e}"))
+                .and_then(|b| {
+                    b.with_optimization_level(GraphOptimizationLevel::Disable)
+                        .map_err(|e| format!("opt disable: {e}"))
+                })
+                .and_then(|b| b.with_parallel_execution(false).map_err(|e| format!("{e}")))
+                .and_then(|b| b.with_inter_threads(1).map_err(|e| format!("{e}")))
+                .and_then(|b| b.with_intra_threads(1).map_err(|e| format!("{e}")))
+                .and_then(|b| {
+                    b.with_config_entry("ep.openvinoexecutionprovider.load_config", ov_lat_cfg)
+                        .map_err(|e| format!("{e}"))
+                })
+                .and_then(|b| b.with_execution_providers([gpu_ep]).map_err(|e| format!("{e}")))
+                .and_then(|mut b| b.commit_from_file(gpu_model).map_err(|e| format!("{e}")))
+            {
+                Ok(session) => {
+                    let mut det = make_detector(session, "OpenVINO GPU", String::new(), side, cfg);
+                    match warmup_and_measure_us(&mut det, &warmup, 2, cfg) {
+                        Ok(us) => {
+                            notes.push(format!("OV-GPU({prec_tag}) {:.1}ms", us as f64 / 1000.0));
+                            let summary = notes.join(" | ");
+                            det.probe_note = summary.clone();
+                            if us < 30_000 {
+                                return Ok(det);
+                            }
+                            consider(us, det);
+                            break 'ov_gpu;
                         }
-                        consider(us, det);
+                        Err(e) => notes.push(format!("OV-GPU({prec_tag}) run:{}", short_probe_err(&e))),
                     }
-                    Err(e) => notes.push(format!("OV-GPU run:{e}")),
                 }
+                Err(e) => notes.push(format!("OV-GPU({prec_tag}) init:{}", short_probe_err(&e))),
             }
-            Err(e) => notes.push(format!("OV-GPU init:{e}")),
         }
 
         let ov_cpu_ep = ort::ep::OpenVINO::default()
             .with_device_type("CPU")
             .with_num_threads(cpu_threads)
-            .build();
+            .with_num_streams(1)
+            .build()
+            .error_on_failure();
         if let Ok(b) = build_base_session(env, 1)
             && let Ok(mut b) = b.with_execution_providers([ov_cpu_ep])
             && let Ok(session) = b.commit_from_file(model_path)
@@ -386,31 +530,37 @@ fn open_best_linux_detector(
             }
         }
     } else if hw_vulkan {
-        let ep = ort::ep::WebGPU::default()
-            .with_dawn_backend_type(DawnBackendType::Vulkan)
-            .with_validation_mode(ValidationMode::Disabled)
-            .with_storage_buffer_cache_mode(BufferCacheMode::Bucket)
-            .with_default_buffer_cache_mode(BufferCacheMode::Bucket)
-            .build();
-        match build_base_session(env, cfg.infer_threads)
-            .and_then(|b| b.with_execution_providers([ep]).map_err(|e| format!("{e}")))
-            .and_then(|mut b| b.commit_from_file(model_path).map_err(|e| format!("{e}")))
-        {
-            Ok(session) => {
-                let mut det = make_detector(session, "WebGPU/Vulkan", String::new(), side, cfg);
-                match warmup_and_measure_us(&mut det, &warmup, 2, cfg) {
-                    Ok(us) => {
-                        notes.push(format!("WGPU {:.1}ms", us as f64 / 1000.0));
-                        if us < 25_000 {
-                            det.probe_note = notes.join(" | ");
-                            return Ok(det);
+        let gpu_models = gpu_candidate_models(model_path);
+        'wgpu: for (gpu_model, prec_tag) in &gpu_models {
+            let ep = ort::ep::WebGPU::default()
+                .with_dawn_backend_type(DawnBackendType::Vulkan)
+                .with_validation_mode(ValidationMode::Disabled)
+                .with_storage_buffer_cache_mode(BufferCacheMode::Bucket)
+                .with_default_buffer_cache_mode(BufferCacheMode::Bucket)
+                .build()
+                .error_on_failure();
+            match build_base_session(env, cfg.infer_threads)
+                .and_then(|b| b.with_execution_providers([ep]).map_err(|e| format!("{e}")))
+                .and_then(|mut b| b.commit_from_file(gpu_model).map_err(|e| format!("{e}")))
+            {
+                Ok(session) => {
+                    let mut det =
+                        make_detector(session, "WebGPU/Vulkan", String::new(), side, cfg);
+                    match warmup_and_measure_us(&mut det, &warmup, 2, cfg) {
+                        Ok(us) => {
+                            notes.push(format!("WGPU({prec_tag}) {:.1}ms", us as f64 / 1000.0));
+                            if us < 30_000 {
+                                det.probe_note = notes.join(" | ");
+                                return Ok(det);
+                            }
+                            consider(us, det);
+                            break 'wgpu;
                         }
-                        consider(us, det);
+                        Err(e) => notes.push(format!("WGPU({prec_tag}) run:{}", short_probe_err(&e))),
                     }
-                    Err(e) => notes.push(format!("WGPU run:{e}")),
                 }
+                Err(e) => notes.push(format!("WGPU({prec_tag}) init:{}", short_probe_err(&e))),
             }
-            Err(e) => notes.push(format!("WGPU init:{e}")),
         }
     } else {
         notes.push("vulkan:none".to_owned());
@@ -419,7 +569,8 @@ fn open_best_linux_detector(
     if let Some(nz) = NonZeroUsize::new(cpu_threads) {
         let xnn_ep = ort::ep::XNNPACK::default()
             .with_intra_op_num_threads(nz)
-            .build();
+            .build()
+            .error_on_failure();
         if let Ok(b) = Session::builder(env)
             && let Ok(b) = b.with_optimization_level(GraphOptimizationLevel::Level3)
             && let Ok(b) = b.with_parallel_execution(false)
@@ -444,8 +595,11 @@ fn open_best_linux_detector(
     notes.push(format!("CPU({cpu_threads}T) {:.1}ms", cpu_us as f64 / 1000.0));
     consider(cpu_us, cpu_det);
 
-    let (_win_us, mut win_det) =
+    let (win_us, mut win_det) =
         best.ok_or_else(|| format!("load {}: no usable EP", model_path.display()))?;
+    if !using_ov && win_us >= 50_000 {
+        notes.push("Intel iGPU? run ./setup_intel_gpu.sh".to_owned());
+    }
     win_det.probe_note = notes.join(" | ");
     eprintln!("Backend probe: {}", win_det.probe_note);
     Ok(win_det)
@@ -467,25 +621,48 @@ impl Detector {
 
         #[cfg(windows)]
         {
-            let ep = ort::ep::DirectML::default()
-                .with_performance_preference(PerformancePreference::HighPerformance)
-                .build();
-            let (session, backend, probe_note) = match build_base_session(env, cfg.infer_threads)?
-                .with_execution_providers([ep])
-                .map_err(|e| format!("DirectML EP: {e}"))?
-                .commit_from_file(model_path)
-            {
-                Ok(s) => (s, "DirectML", "DirectML HighPerformance".to_owned()),
-                Err(ep_err) => {
-                    eprintln!("DirectML EP init failed ({ep_err}); falling back to CPU");
-                    let s = build_base_session(env, cfg.infer_threads)?
-                        .commit_from_file(model_path)
-                        .map_err(|e| format!("load {}: {e}", model_path.display()))?;
-                    (s, "CPU fallback", format!("DML failed -> CPU({}T)", cfg.infer_threads))
-                }
-            };
-            let mut det = make_detector(session, backend, probe_note, side, cfg);
             let warmup = vec![0u8; 3 * side * side];
+            let mut chosen = None;
+            let mut last_err = String::new();
+            for (gpu_model, prec_tag) in gpu_candidate_models(model_path) {
+                let ep = ort::ep::DirectML::default()
+                    .with_performance_preference(PerformancePreference::HighPerformance)
+                    .build()
+                    .error_on_failure();
+                match build_base_session(env, cfg.infer_threads)
+                    .and_then(|b| b.with_execution_providers([ep]).map_err(|e| format!("{e}")))
+                    .and_then(|mut b| b.commit_from_file(&gpu_model).map_err(|e| format!("{e}")))
+                {
+                    Ok(s) => {
+                        let note = format!("DirectML HighPerformance ({prec_tag})");
+                        let mut det = make_detector(s, "DirectML", note, side, cfg);
+                        match det.detect(&warmup, side).and_then(|_| det.detect(&warmup, side)) {
+                            Ok(_) => {
+                                det.gate =
+                                    ThresholdGate::new(cfg.base_conf, cfg.relaxed_conf, cfg.relax_frames);
+                                chosen = Some(det);
+                                break;
+                            }
+                            Err(e) => last_err = e,
+                        }
+                    }
+                    Err(e) => last_err = e,
+                }
+            }
+            if let Some(det) = chosen {
+                return Ok(det);
+            }
+            eprintln!("DirectML EP init/run failed ({last_err}); falling back to CPU");
+            let s = build_base_session(env, cfg.infer_threads)?
+                .commit_from_file(model_path)
+                .map_err(|e| format!("load {}: {e}", model_path.display()))?;
+            let mut det = make_detector(
+                s,
+                "CPU fallback",
+                format!("DML failed -> CPU({}T)", cfg.infer_threads),
+                side,
+                cfg,
+            );
             for _ in 0..2 {
                 let _ = det.detect(&warmup, side);
             }
@@ -505,90 +682,216 @@ impl Detector {
     pub fn current_threshold(&self) -> f32 {
         self.gate.current()
     }
+}
 
-    /// Runs GPU inference on a `side x side` RGB buffer and returns grouped candidates + markers.
-    pub fn detect(&mut self, rgb: &[u8], side: usize) -> Result<FrameDetections, String> {
-        if side != self.side || rgb.len() != side * side * 3 {
+#[inline(always)]
+fn push_box(parts: &mut Vec<PartDet>, kind: usize, cx: f32, cy: f32, w: f32, h: f32, score: f32) {
+    if !cx.is_finite() || !cy.is_finite() || !w.is_finite() || !h.is_finite() {
+        return;
+    }
+    if w <= 1.0 || h <= 1.0 {
+        return;
+    }
+    parts.push(PartDet {
+        kind,
+        box_: Rect {
+            x: cx - w * 0.5,
+            y: cy - h * 0.5,
+            w,
+            h,
+        },
+        score,
+    });
+}
+
+fn scan_detections_f32(
+    out: &[f32],
+    anchors: usize,
+    threshold: f32,
+    scale_back: f32,
+    parts: &mut Vec<PartDet>,
+) {
+    let cx_row = &out[0..anchors];
+    let cy_row = &out[anchors..2 * anchors];
+    let w_row = &out[2 * anchors..3 * anchors];
+    let h_row = &out[3 * anchors..4 * anchors];
+    for kind in 0..TOTAL_CLASSES {
+        let scores = &out[(4 + kind) * anchors..(5 + kind) * anchors];
+        for (anchor, &score) in scores.iter().enumerate() {
+            if score < threshold || !score.is_finite() {
+                continue;
+            }
+            push_box(
+                parts,
+                kind,
+                cx_row[anchor] * scale_back,
+                cy_row[anchor] * scale_back,
+                w_row[anchor] * scale_back,
+                h_row[anchor] * scale_back,
+                score,
+            );
+        }
+    }
+}
+
+fn scan_detections_f16(
+    out: &[f16],
+    anchors: usize,
+    threshold: f32,
+    scale_back: f32,
+    parts: &mut Vec<PartDet>,
+) {
+    // Positive finite IEEE-754 binary16 values are strictly ordered in raw u16 bits (< 0x7C00).
+    let thresh_bits = f16::from_f32(threshold.max(1e-4)).to_bits();
+    let cx_row = &out[0..anchors];
+    let cy_row = &out[anchors..2 * anchors];
+    let w_row = &out[2 * anchors..3 * anchors];
+    let h_row = &out[3 * anchors..4 * anchors];
+    for kind in 0..TOTAL_CLASSES {
+        let scores = &out[(4 + kind) * anchors..(5 + kind) * anchors];
+        for (anchor, &raw_score) in scores.iter().enumerate() {
+            let bits = raw_score.to_bits();
+            if bits < thresh_bits || bits >= 0x7C00 {
+                continue;
+            }
+            push_box(
+                parts,
+                kind,
+                cx_row[anchor].to_f32() * scale_back,
+                cy_row[anchor].to_f32() * scale_back,
+                w_row[anchor].to_f32() * scale_back,
+                h_row[anchor].to_f32() * scale_back,
+                raw_score.to_f32(),
+            );
+        }
+    }
+}
+
+impl Detector {
+    /// Downscales `side -> model_side`, applies conditioning (contrast/saturation/CAS), and
+    /// populates the NCHW input buffer (`f16` or `f32`) without mutating `rgb`.
+    pub fn prepare_conditioned(
+        &mut self,
+        rgb: &[u8],
+        side: usize,
+        cond: &ConditioningConfig,
+        grade_ws: &mut GradeWorkspace,
+    ) -> Result<(), String> {
+        if side != self.frame_side || rgb.len() != side * side * 3 {
             return Err(format!(
                 "frame size mismatch: got {} bytes for side={side}, expected {}",
                 rgb.len(),
-                self.side
+                self.frame_side
             ));
         }
-
-        let plane = side * side;
-        let (p0, rest) = self.input.split_at_mut(plane);
-        let (p1, p2) = rest.split_at_mut(plane);
-        let lut = &self.norm_lut;
-        for (i, px) in rgb.chunks_exact(3).enumerate() {
-            p0[i] = lut[px[0] as usize];
-            p1[i] = lut[px[1] as usize];
-            p2[i] = lut[px[2] as usize];
-        }
-
-        let threshold = self.gate.current();
-        let tensor = TensorRef::from_array_view(([1usize, 3, side, side], self.input.as_slice()))
-            .map_err(|e| format!("tensor view: {e}"))?;
-        let outputs = self
-            .session
-            .run(ort::inputs![tensor])
-            .map_err(|e| format!("session run: {e}"))?;
-
-        let (shape, out) = outputs[0]
-            .try_extract_tensor::<f32>()
-            .map_err(|e| format!("extract output: {e}"))?;
-        if shape.len() != 3 || shape[0] != 1 {
-            return Err(format!("unexpected output shape: {shape:?}"));
-        }
-
-        let channels = shape[1] as usize;
-        let anchors = shape[2] as usize;
-        if channels < 4 + TOTAL_CLASSES {
-            return Err(format!(
-                "expected >= {} output channels (4 + 6 classes), got {channels}",
-                4 + TOTAL_CLASSES
-            ));
-        }
-
-        // Scan contiguous class score rows linearly first; read box coords only for threshold hits.
-        self.parts.clear();
-        let cx_row = &out[0..anchors];
-        let cy_row = &out[anchors..2 * anchors];
-        let w_row = &out[2 * anchors..3 * anchors];
-        let h_row = &out[3 * anchors..4 * anchors];
-
-        for kind in 0..TOTAL_CLASSES {
-            let scores = &out[(4 + kind) * anchors..(5 + kind) * anchors];
-            for (anchor, &score) in scores.iter().enumerate() {
-                if score < threshold || !score.is_finite() {
-                    continue;
-                }
-                let cx = cx_row[anchor];
-                let cy = cy_row[anchor];
-                let w = w_row[anchor];
-                let h = h_row[anchor];
-                if !cx.is_finite() || !cy.is_finite() || !w.is_finite() || !h.is_finite() {
-                    continue;
-                }
-                if w <= 1.0 || h <= 1.0 {
-                    continue;
-                }
-                self.parts.push(PartDet {
-                    kind,
-                    box_: Rect {
-                        x: cx - w * 0.5,
-                        y: cy - h * 0.5,
-                        w,
-                        h,
-                    },
-                    score,
-                });
+        let dst_side = self.model_side;
+        match &mut self.input {
+            InputStorage::F16 { buf, lut } => {
+                prepare_nchw(
+                    rgb,
+                    side,
+                    dst_side,
+                    &self.x_lut,
+                    &self.y_lut,
+                    cond,
+                    grade_ws,
+                    lut,
+                    buf,
+                );
             }
+            InputStorage::F32 { buf, lut } => {
+                prepare_nchw(
+                    rgb,
+                    side,
+                    dst_side,
+                    &self.x_lut,
+                    &self.y_lut,
+                    cond,
+                    grade_ws,
+                    lut,
+                    buf,
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// Executes inference on the already-prepared NCHW tensor and decodes 6-class boxes into
+    /// `frame_side x frame_side` coordinates.
+    pub fn run_prepared(&mut self) -> Result<FrameDetections, String> {
+        let dst_side = self.model_side;
+        let scale_back = self.frame_side as f32 / dst_side as f32;
+        let threshold = self.gate.current();
+        let outputs = match &self.input {
+            InputStorage::F16 { buf, .. } => {
+                let tensor = TensorRef::from_array_view(([1usize, 3, dst_side, dst_side], buf.as_slice()))
+                    .map_err(|e| format!("tensor view: {e}"))?;
+                self.session
+                    .run(ort::inputs![tensor])
+                    .map_err(|e| format!("session run: {e}"))?
+            }
+            InputStorage::F32 { buf, .. } => {
+                let tensor = TensorRef::from_array_view(([1usize, 3, dst_side, dst_side], buf.as_slice()))
+                    .map_err(|e| format!("tensor view: {e}"))?;
+                self.session
+                    .run(ort::inputs![tensor])
+                    .map_err(|e| format!("session run: {e}"))?
+            }
+        };
+
+        self.parts.clear();
+        if self.output_is_f16 {
+            let (shape, out) = outputs[0]
+                .try_extract_tensor::<f16>()
+                .map_err(|e| format!("extract output f16: {e}"))?;
+            if shape.len() != 3 || shape[0] != 1 {
+                return Err(format!("unexpected output shape: {shape:?}"));
+            }
+            let channels = shape[1] as usize;
+            let anchors = shape[2] as usize;
+            if channels < 4 + TOTAL_CLASSES {
+                return Err(format!(
+                    "expected >= {} output channels (4 + 6 classes), got {channels}",
+                    4 + TOTAL_CLASSES
+                ));
+            }
+            scan_detections_f16(out, anchors, threshold, scale_back, &mut self.parts);
+        } else {
+            let (shape, out) = outputs[0]
+                .try_extract_tensor::<f32>()
+                .map_err(|e| format!("extract output: {e}"))?;
+            if shape.len() != 3 || shape[0] != 1 {
+                return Err(format!("unexpected output shape: {shape:?}"));
+            }
+            let channels = shape[1] as usize;
+            let anchors = shape[2] as usize;
+            if channels < 4 + TOTAL_CLASSES {
+                return Err(format!(
+                    "expected >= {} output channels (4 + 6 classes), got {channels}",
+                    4 + TOTAL_CLASSES
+                ));
+            }
+            scan_detections_f32(out, anchors, threshold, scale_back, &mut self.parts);
         }
 
         let detections = postprocess(&mut self.parts);
         self.gate.note(!detections.bodies.is_empty());
         Ok(detections)
+    }
+
+    /// Preprocesses `side x side` RGB (without grading), runs inference, and returns detections
+    /// scaled into `side x side` frame coordinates.
+    pub fn detect(&mut self, rgb: &[u8], side: usize) -> Result<FrameDetections, String> {
+        let identity = ConditioningConfig {
+            sharpen: 0.0,
+            contrast: 1.0,
+            saturation: 1.0,
+        };
+        let mut ws = std::mem::replace(&mut self.fallback_ws, GradeWorkspace::new(0));
+        let prep_res = self.prepare_conditioned(rgb, side, &identity, &mut ws);
+        self.fallback_ws = ws;
+        prep_res?;
+        self.run_prepared()
     }
 }
 
@@ -893,23 +1196,66 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "loads bundled detector.onnx"]
+    fn bilinear_lut_and_fp16_candidate_resolution_are_exact() {
+        let lut = build_axis_lut(736, 640);
+        assert_eq!(lut.len(), 640);
+        for s in &lut {
+            assert!(s.i0 < 736 && s.i1 < 736);
+            assert_eq!(s.w0_q8 + s.w1_q8, 256);
+        }
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("model");
+        let fp32 = dir.join("detector_640.onnx");
+        assert_eq!(
+            f16_io_model_candidate(&fp32),
+            Some(dir.join("detector_640_fp16_f16.onnx"))
+        );
+        assert_eq!(
+            fp16_model_candidate(&fp32),
+            Some(dir.join("detector_640_fp16.onnx"))
+        );
+        assert_eq!(
+            fp16_model_candidate(&dir.join("detector_640_fp16.onnx")),
+            None
+        );
+    }
+
+    #[test]
+    #[ignore = "loads bundled detector_640.onnx (+ detector_640_fp16_f16.onnx / detector_640_fp16.onnx)"]
     fn detector_onnx_runs_inference_on_blank_frame() {
         let model = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("model")
-            .join("detector.onnx");
+            .join("detector_640.onnx");
         let mut det = Detector::open(&model, 736, &DetectionConfig::default())
-            .expect("open ONNX detector");
+            .expect("open ONNX 640 detector");
+        assert_eq!(det.model_side, 640);
+        assert_eq!(det.frame_side, 736);
         let blank = vec![0u8; 736 * 736 * 3];
-        let _ = det.detect(&blank, 736).expect("warmup inference");
-        let t0 = std::time::Instant::now();
+        let mut ws = GradeWorkspace::new(736);
+        let cond = ConditioningConfig::default();
+        det.prepare_conditioned(&blank, 736, &cond, &mut ws)
+            .expect("warmup prep");
+        let _ = det.run_prepared().expect("warmup inference");
+
+        let mut prep_total = 0.0f64;
+        let mut infer_total = 0.0f64;
         let mut last_empty = true;
         for _ in 0..10 {
-            let out = det.detect(&blank, 736).expect("run blank inference");
+            let t0 = std::time::Instant::now();
+            det.prepare_conditioned(&blank, 736, &cond, &mut ws)
+                .expect("prepare");
+            prep_total += t0.elapsed().as_secs_f64() * 1000.0;
+            let t1 = std::time::Instant::now();
+            let out = det.run_prepared().expect("run blank inference");
+            infer_total += t1.elapsed().as_secs_f64() * 1000.0;
             last_empty = out.bodies.is_empty();
         }
-        let avg_ms = t0.elapsed().as_secs_f64() * 1000.0 / 10.0;
-        eprintln!("ONNX 736x736 infer avg: {avg_ms:.2} ms");
+        eprintln!(
+            "ONNX 736->640 [{} | {}] prep avg: {:.2} ms, infer avg: {:.2} ms",
+            det.backend_name(),
+            det.probe_note(),
+            prep_total / 10.0,
+            infer_total / 10.0
+        );
         assert!(last_empty);
     }
 }

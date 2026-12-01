@@ -2,12 +2,13 @@
 name = "pc2_controller"
 version = "0.1.0"
 edition = "2024"
-description = "Dual-PC inference, 10-frame memory, ABCurves motion planner, and MAKCU controller"
+description = "Dual-PC inference, 10-frame memory, ABCurves motion planner, and Medius HID controller"
 
 [dependencies]
 abcurves-native = { path = "vendor/abcurves/rust/abcurves" }
+half = "2.7"
 lz4_flex = { version = "0.11", default-features = false, features = ["safe-decode"] }
-makcu = "0.3"
+medius = "3.5.0"
 serde = { version = "1", features = ["derive"] }
 toml = "0.8"
 zune-core = "0.5"
@@ -17,7 +18,7 @@ zune-jpeg = "0.5"
 jpeg-encoder = "0.6"
 
 [target.'cfg(windows)'.dependencies]
-ort = { version = "2.0.0-rc.15", features = ["directml"] }
+ort = { version = "2.0.0-rc.15", features = ["directml", "half"] }
 windows = { version = "0.62", features = [
     "Win32_Foundation",
     "Win32_Media",
@@ -31,7 +32,7 @@ windows = { version = "0.62", features = [
 
 [target.'cfg(not(windows))'.dependencies]
 libc = "0.2"
-ort = { version = "2.0.0-rc.15", default-features = false, features = ["std", "ndarray", "api-24", "load-dynamic", "webgpu", "xnnpack", "openvino"] }
+ort = { version = "2.0.0-rc.15", default-features = false, features = ["std", "ndarray", "api-24", "half", "load-dynamic", "webgpu", "xnnpack", "openvino"] }
 
 [profile.release]
 opt-level = 3

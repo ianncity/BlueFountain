@@ -72,6 +72,10 @@ pub struct CurveConfig {
 pub struct MakcuConfig {
     pub port: String,
     pub gate_button: String,
+    /// Native physical mouse X/Y passthrough scale percentage via Medius LOCK (1..=255, 100 = 1:1).
+    pub mouse_scale: i16,
+    /// Optional forced HID polling rate in Hz (0 = mouse native bInterval, 1..=1000 = override).
+    pub force_poll_hz: u16,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -103,7 +107,7 @@ impl Default for ConditioningConfig {
 impl Default for DetectionConfig {
     fn default() -> Self {
         Self {
-            model_path: "model/detector.onnx".to_owned(),
+            model_path: "model/detector_640.onnx".to_owned(),
             base_conf: 0.32,
             relaxed_conf: 0.28,
             relax_frames: 8,
@@ -147,6 +151,8 @@ impl Default for MakcuConfig {
         Self {
             port: "auto".to_owned(),
             gate_button: "right".to_owned(),
+            mouse_scale: 100,
+            force_poll_hz: 0,
         }
     }
 }
@@ -245,6 +251,42 @@ impl Config {
             _ => 16,
         };
         self.curve.seed_hfov_deg = self.curve.seed_hfov_deg.clamp(30.0, 140.0);
+        self.makcu.mouse_scale = self.makcu.mouse_scale.clamp(1, 255);
+        self.makcu.force_poll_hz = self.makcu.force_poll_hz.min(1000);
         self.diagnostics.refresh_ms = self.diagnostics.refresh_ms.clamp(100, 5000);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_makcu_toml_uses_neutral_defaults_and_clamps_bounds() {
+        let mut cfg: Config = toml::from_str(
+            r#"
+            [makcu]
+            port = "COM3"
+            gate_button = "side1"
+            "#,
+        )
+        .expect("parse legacy makcu config");
+        cfg.clamp();
+        assert_eq!(cfg.makcu.port, "COM3");
+        assert_eq!(cfg.makcu.gate_button, "side1");
+        assert_eq!(cfg.makcu.mouse_scale, 100);
+        assert_eq!(cfg.makcu.force_poll_hz, 0);
+
+        let mut clamped: Config = toml::from_str(
+            r#"
+            [makcu]
+            mouse_scale = -10
+            force_poll_hz = 4000
+            "#,
+        )
+        .expect("parse out-of-range makcu config");
+        clamped.clamp();
+        assert_eq!(clamped.makcu.mouse_scale, 1);
+        assert_eq!(clamped.makcu.force_poll_hz, 1000);
     }
 }

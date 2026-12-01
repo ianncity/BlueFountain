@@ -16,3 +16,6 @@ quality = 90
 
 # Zero-based monitor index (0 = primary monitor):
 display = 0
+
+# Append diagnostics to display_helper.log next to the executable:
+log = false

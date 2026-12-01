@@ -35,6 +35,8 @@ cargo build --release
 
 Copy `target/release/display_helper.exe` and `display_helper.toml` into `release/DisplayHelper/`.
 
+Release builds use the windows subsystem (no console window). Diagnostics go to `display_helper.log` next to the exe when `log = true`; stop a running instance with `display_helper.exe --stop` (writes a `display_helper.stop` sentinel the instance consumes).
+
 ## Run policy
 
 Do not launch `display_helper.exe`, start live capture, or run end-to-end pipelines unless the user explicitly asks. Development is expected to be complete before any run.

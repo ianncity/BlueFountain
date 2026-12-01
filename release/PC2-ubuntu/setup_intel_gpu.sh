@@ -30,29 +30,45 @@ with urllib.request.urlopen(urllib.request.Request(whl_url, headers={"User-Agent
     data = r.read()
 
 zf = zipfile.ZipFile(io.BytesIO(data))
-for member in zf.namelist():
+entries = []
+for info in zf.infolist():
+    member = info.filename
     if not member.startswith("onnxruntime/capi/"):
         continue
     name = os.path.basename(member)
-    if not name or ".py" in name or name.endswith(".pyc") or "pybind" in name:
+    if not name or ".py" in name or name.endswith(".pyc") or "pybind" in name or "npu_plugin" in name:
         continue
     if ".so" in name:
-        dst = os.path.join("openvino", name)
+        entries.append((name, info.CRC, info.file_size, member))
+
+# Extract canonical longest-named file for identical soname siblings and symlink aliases to avoid duplicate 50+ MB blobs.
+by_crc_size = {}
+for name, crc, size, member in sorted(entries, key=lambda e: (-len(e[0]), e[0])):
+    dst = os.path.join("openvino", name)
+    key = (crc, size)
+    if key in by_crc_size:
+        target = by_crc_size[key]
+        if os.path.lexists(dst):
+            os.remove(dst)
+        os.symlink(target, dst)
+    else:
         with open(dst, "wb") as f:
             f.write(zf.read(member))
         os.chmod(dst, 0o755)
+        by_crc_size[key] = name
 
 for extra in ["onnxruntime/LICENSE", "onnxruntime/ThirdPartyNotices.txt"]:
     if extra in zf.namelist():
         with open(os.path.join("openvino", os.path.basename(extra)), "wb") as f:
             f.write(zf.read(extra))
 
-for f in os.listdir("openvino"):
+for f in sorted(os.listdir("openvino")):
     if f.startswith("libonnxruntime.so.") and not os.path.exists("openvino/libonnxruntime.so"):
         os.symlink(f, "openvino/libonnxruntime.so")
         break
 PY
 
-echo "[3/3] Verifying OpenCL GPU detection:"
+echo "[3/3] Verifying OpenCL GPU detection & /dev/dri permissions:"
 clinfo -l || true
-echo "Done. Log out and back in once if render/video group was newly added, then run ./pc2_controller"
+ls -l /dev/dri/renderD* 2>/dev/null || true
+echo "Done. Log out and back in once if render/video group was newly added (or run 'newgrp render'), then run ./pc2_controller"

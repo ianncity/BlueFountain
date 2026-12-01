@@ -18,6 +18,8 @@ pub struct Config {
     pub quality: u8,
     /// Zero-based monitor index (0 = primary monitor).
     pub display: u32,
+    /// Append diagnostics to `display_helper.log` next to the executable.
+    pub log: bool,
 }
 
 impl Default for Config {
@@ -29,6 +31,7 @@ impl Default for Config {
             target_fps: 30,
             quality: 90,
             display: 0,
+            log: false,
         }
     }
 }
@@ -85,6 +88,11 @@ impl Config {
                         self.display = n;
                     }
                 }
+                "log" => {
+                    if let Ok(b) = val.parse::<bool>() {
+                        self.log = b;
+                    }
+                }
                 _ => {}
             }
         }
@@ -124,6 +132,7 @@ impl Config {
                         self.display = v;
                     }
                 }
+                "--log" => self.log = true,
                 _ => {}
             }
         }
@@ -159,12 +168,14 @@ mod tests {
             target_fps = 45
             quality = 88
             display = 1
+            log = true
             "#,
         );
         assert_eq!(cfg.peer_addr, "10.0.0.2:30000");
         assert_eq!(cfg.target_fps, 45);
         assert_eq!(cfg.quality, 88);
         assert_eq!(cfg.display, 1);
+        assert!(cfg.log);
 
         cfg.apply_args([
             "--peer".into(),
@@ -177,5 +188,6 @@ mod tests {
         assert_eq!(cfg.peer_addr, "10.0.0.5:29736");
         assert_eq!(cfg.target_fps, 90);
         assert_eq!(cfg.quality, 92);
+        assert!(cfg.log);
     }
 }

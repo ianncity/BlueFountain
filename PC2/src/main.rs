@@ -248,12 +248,13 @@ fn main() {
     };
 
     println!(
-        "PC2 active | {} | UDP {} | Model {} | ABCurves {}ms | MAKCU {} (gate: {}) | WakeLock ON",
+        "PC2 active | {} | UDP {} | Model {} | ABCurves {}ms | MAKCU {} [{}] (gate: {}) | WakeLock ON",
         detector.backend_name(),
         cfg.network.listen_addr,
         model_path.display(),
         cfg.curve.commitment_ms,
         makcu.port_name(),
+        makcu.summary(),
         cfg.makcu.gate_button
     );
 
@@ -436,11 +437,16 @@ fn main() {
         last_gate_epoch = cur_epoch;
 
         let t0 = Instant::now();
-        grade::apply(&mut rgb, side, &cfg.conditioning, &mut grade_ws);
+        if let Err(e) =
+            detector.prepare_conditioned(&rgb, side, &cfg.conditioning, &mut grade_ws)
+        {
+            eprintln!("Frame prep error: {e}");
+            continue;
+        }
         let g_us = t0.elapsed().as_micros().min(u32::MAX as u128) as u32;
 
         let t1 = Instant::now();
-        let dets = match detector.detect(&rgb, side) {
+        let dets = match detector.run_prepared() {
             Ok(d) => d,
             Err(e) => {
                 eprintln!("Inference error: {e}");

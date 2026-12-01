@@ -1,10 +1,14 @@
+#![cfg_attr(all(not(debug_assertions), not(test)), windows_subsystem = "windows")]
 //! Lightweight display helper with automatic local-network discovery.
 
 mod display;
 mod config;
+mod log;
 mod net;
 
 use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
@@ -43,14 +47,20 @@ fn resolve_peer_target(cfg: &Config) -> Option<SocketAddr> {
         match cfg.peer_addr.parse::<SocketAddr>() {
             Ok(addr) => return Some(addr),
             Err(e) => {
-                eprintln!("Invalid peer address '{}': {e}", cfg.peer_addr);
+                log::line(format_args!("Invalid peer address '{}': {e}", cfg.peer_addr));
                 std::process::exit(1);
             }
         }
     }
 
-    println!("Looking for display host (port {})...", cfg.port);
+    log::line(format_args!(
+        "Looking for display host (port {})...",
+        cfg.port
+    ));
     while RUNNING.load(Ordering::Relaxed) {
+        if stop_requested() {
+            return None;
+        }
         if let Some(addr) = discover_peer_once(cfg.port, Duration::from_millis(500)) {
             return Some(addr);
         }
@@ -58,9 +68,51 @@ fn resolve_peer_target(cfg: &Config) -> Option<SocketAddr> {
     None
 }
 
+/// Candidate locations for the stop sentinel (executable directory, then CWD).
+fn stop_paths() -> Vec<PathBuf> {
+    static PATHS: OnceLock<Vec<PathBuf>> = OnceLock::new();
+    PATHS
+        .get_or_init(|| {
+            let mut out = Vec::with_capacity(2);
+            if let Ok(exe) = std::env::current_exe()
+                && let Some(dir) = exe.parent()
+            {
+                out.push(dir.join("display_helper.stop"));
+            }
+            out.push(PathBuf::from("display_helper.stop"));
+            out
+        })
+        .clone()
+}
+
+/// True when `--stop` was requested; consumes any sentinel so it fires once.
+fn stop_requested() -> bool {
+    let mut found = false;
+    for path in stop_paths() {
+        if path.exists() && std::fs::remove_file(&path).is_ok() {
+            found = true;
+        }
+    }
+    found
+}
+
+/// Creates the stop sentinel for a running instance; falls back to CWD if the
+/// executable directory is not writable.
+fn request_stop() {
+    for path in stop_paths() {
+        if std::fs::write(&path, b"stop").is_ok() {
+            return;
+        }
+    }
+}
+
 fn sleep_interruptible(total: Duration) {
     let start = Instant::now();
     while RUNNING.load(Ordering::Relaxed) {
+        if stop_requested() {
+            RUNNING.store(false, Ordering::SeqCst);
+            return;
+        }
         let elapsed = start.elapsed();
         if elapsed >= total {
             break;
@@ -70,7 +122,15 @@ fn sleep_interruptible(total: Duration) {
 }
 
 fn main() {
+    if std::env::args().any(|arg| arg == "--stop") {
+        request_stop();
+        return;
+    }
+
     let cfg = Config::load();
+    log::init(cfg.log);
+    // Consume any stale sentinel left by a `--stop` that found no running instance.
+    let _ = stop_requested();
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let _ = SetConsoleCtrlHandler(Some(ctrl_handler), true);
@@ -85,7 +145,7 @@ fn main() {
     let mut sender = match UdpFrameSender::connect_addr(peer_addr, raw_bytes) {
         Ok(s) => s,
         Err(e) => {
-            eprintln!("Unable to connect to display host at {peer_addr}: {e}");
+            log::line(format_args!("Unable to connect to display host at {peer_addr}: {e}"));
             std::process::exit(1);
         }
     };
@@ -97,7 +157,7 @@ fn main() {
         match DxgiCapture::new(cfg.display, cfg.side) {
             Ok(c) => break c,
             Err(e) => {
-                eprintln!("Display init waiting ({e}); retrying in 1s...");
+                log::line(format_args!("Display init waiting ({e}); retrying in 1s..."));
                 sleep_interruptible(Duration::from_secs(1));
             }
         }
@@ -105,14 +165,14 @@ fn main() {
 
     let mut rgb_buf = vec![0u8; raw_bytes];
     let (fw, fh) = capturer.full_dimensions();
-    println!(
+    log::line(format_args!(
         "Display helper ready | {}x{} source, {}x{} @ {} Hz",
         fw,
         fh,
         cfg.side,
         cfg.side,
         cfg.target_fps
-    );
+    ));
 
     let frame_period = Duration::from_secs_f64(1.0 / cfg.target_fps as f64);
     let epoch = Instant::now();
@@ -121,6 +181,9 @@ fn main() {
     let mut last_send = Instant::now();
 
     while RUNNING.load(Ordering::Relaxed) {
+        if stop_requested() {
+            break;
+        }
         let now = Instant::now();
         if now < next_tick {
             std::thread::sleep(next_tick - now);
@@ -139,7 +202,7 @@ fn main() {
                 }
             }
             Err(e) => {
-                eprintln!("Display reset ({e}); recovering...");
+                log::line(format_args!("Display reset ({e}); recovering..."));
                 sleep_interruptible(Duration::from_millis(250));
                 continue;
             }
@@ -155,7 +218,7 @@ fn main() {
             side: cfg.side as u16,
         };
         if let Err(e) = sender.send_frame(meta, &rgb_buf, cfg.quality) {
-            eprintln!("Network send error: {e}");
+            log::line(format_args!("Network send error: {e}"));
         } else {
             last_send = Instant::now();
         }
