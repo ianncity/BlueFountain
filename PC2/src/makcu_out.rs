@@ -163,17 +163,24 @@ impl MakcuBridge {
         self.left_pressed.load(Ordering::Relaxed)
     }
 
-    /// Emits a fire-and-forget relative HID movement `(dx, dy)` over Medius 6 Mbaud serial.
-    pub fn move_xy(&self, dx: i32, dy: i32) {
+    /// Queues relative motion for the next mouse report, even while the physical mouse is still.
+    pub fn move_xy(&self, dx: i32, dy: i32) -> (i32, i32) {
         if dx == 0 && dy == 0 {
-            return;
+            return (0, 0);
         }
         let cx = dx.clamp(-32767, 32767) as i16;
         let cy = dy.clamp(-32767, 32767) as i16;
-        if self.device.move_rel(cx, cy).is_ok() {
-            self.sent.lock().unwrap().record(Instant::now(), cx, cy);
-        } else {
-            self.connected.store(false, Ordering::Relaxed);
+        match self.device.move_rel_now(cx, cy) {
+            Ok(()) => {
+                self.sent.lock().unwrap().record(Instant::now(), cx, cy);
+                (i32::from(cx), i32::from(cy))
+            }
+            Err(e) => {
+                if self.connected.swap(false, Ordering::Relaxed) {
+                    eprintln!("Medius move failed: {e}");
+                }
+                (0, 0)
+            }
         }
     }
 

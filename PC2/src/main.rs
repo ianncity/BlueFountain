@@ -114,7 +114,84 @@ struct SharedSnapshot {
     frame_seq: u64,
     received_at: Instant,
     sent_at_receive: SentCounts,
-    target: Option<(u64, ObservationTarget)>,
+    target: Option<ObservationTarget>,
+}
+
+#[derive(Default)]
+struct ControlFrames {
+    last_seq: Option<u64>,
+    last_target_at: Option<Instant>,
+    missed_frames: u8,
+}
+
+enum ControlUpdate {
+    Keep,
+    Observe(ObservationTarget, SentCounts),
+    Clear,
+}
+
+impl ControlFrames {
+    fn update(&mut self, snapshot: Option<SharedSnapshot>, now: Instant) -> ControlUpdate {
+        if let Some(snap) = snapshot
+            && self.last_seq != Some(snap.frame_seq)
+        {
+            self.last_seq = Some(snap.frame_seq);
+            if now.saturating_duration_since(snap.received_at) <= Duration::from_millis(240) {
+                if let Some(target) = snap.target {
+                    self.last_target_at = Some(now);
+                    self.missed_frames = 0;
+                    return ControlUpdate::Observe(target, snap.sent_at_receive);
+                }
+                self.missed_frames = self.missed_frames.saturating_add(1);
+            }
+        }
+
+        // A new result can arrive late because of inference. Only expire a held
+        // trajectory when fresh results keep missing or no usable result arrives.
+        if self.last_target_at.is_some_and(|at| {
+            self.missed_frames >= 3 || now.saturating_duration_since(at) > Duration::from_millis(180)
+        }) {
+            self.last_target_at = None;
+            return ControlUpdate::Clear;
+        }
+        ControlUpdate::Keep
+    }
+}
+
+#[cfg(test)]
+mod control_frame_tests {
+    use super::*;
+
+    #[test]
+    fn rejects_a_stale_result_and_clears_a_stalled_track() {
+        let mut frames = ControlFrames::default();
+        let now = Instant::now();
+        let snapshot = SharedSnapshot {
+            frame_seq: 1,
+            received_at: now - Duration::from_millis(241),
+            sent_at_receive: SentCounts::default(),
+            target: Some(ObservationTarget {
+                error_px: Point::new(100.0, 0.0),
+                counts_per_px: Point::new(1.5, 1.5),
+                full_width: 2560,
+            }),
+        };
+        assert!(matches!(frames.update(Some(snapshot), now), ControlUpdate::Keep));
+        let new_snapshot = SharedSnapshot {
+            frame_seq: 2,
+            received_at: now - Duration::from_millis(200),
+            ..snapshot
+        };
+        assert!(matches!(frames.update(Some(new_snapshot), now), ControlUpdate::Observe(..)));
+        assert!(matches!(
+            frames.update(Some(new_snapshot), now + Duration::from_millis(179)),
+            ControlUpdate::Keep
+        ));
+        assert!(matches!(
+            frames.update(Some(new_snapshot), now + Duration::from_millis(181)),
+            ControlUpdate::Clear
+        ));
+    }
 }
 
 /// Double-buffered slot decoupling UDP/JPEG decode from GPU ONNX execution.
@@ -325,10 +402,9 @@ fn main() {
 
         let tick = Duration::from_micros(1000);
         let mut next_tick = Instant::now();
-        let mut last_seq = 0u64;
+        let mut frames = ControlFrames::default();
         let mut was_gated = false;
         let mut active_gate_epoch = ctrl_makcu.gate_epoch();
-        let mut target_id = None;
 
         while RUNNING.load(Ordering::Relaxed) {
             let gated = ctrl_makcu.is_gate_held();
@@ -336,7 +412,7 @@ fn main() {
                 if was_gated {
                     curve.reset();
                     was_gated = false;
-                    target_id = None;
+                    frames = ControlFrames::default();
                 }
                 ctrl_telemetry.record_control_idle(ctrl_makcu.is_firing(), ctrl_makcu.is_connected());
                 thread::sleep(Duration::from_millis(4));
@@ -364,39 +440,25 @@ fn main() {
                 curve.reset();
                 was_gated = true;
                 active_gate_epoch = gate_epoch;
-                target_id = None;
-                if let Ok(guard) = ctrl_shared.lock()
-                    && let Some(snap) = *guard
-                {
-                    last_seq = snap.frame_seq.saturating_sub(1);
-                }
+                frames = ControlFrames::default();
             }
 
-            if let Some(snap) = ctrl_shared.lock().ok().and_then(|g| *g) {
-                if snap.received_at.elapsed() > Duration::from_millis(180) {
-                    if target_id.take().is_some() {
+            let snapshot = ctrl_shared.lock().ok().and_then(|g| *g);
+            match frames.update(snapshot, Instant::now()) {
+                ControlUpdate::Observe(target, sent_at_receive) => {
+                    let movement = ctrl_makcu.sent_total().since(sent_at_receive);
+                    if let Err(e) = curve.observe(target, movement) {
+                        eprintln!("ABCurves observe reset ({e})");
                         curve.reset();
-                    }
-                } else if snap.frame_seq != last_seq {
-                    last_seq = snap.frame_seq;
-                    let new_id = snap.target.map(|(id, _)| id);
-                    if target_id.is_some() && new_id != target_id {
-                        curve.reset();
-                    }
-                    target_id = new_id;
-                    if let Some((_, target)) = snap.target {
-                        let movement = ctrl_makcu.sent_total().since(snap.sent_at_receive);
-                        if let Err(e) = curve.observe(target, movement) {
-                            eprintln!("ABCurves observe reset ({e})");
-                            curve.reset();
-                        }
                     }
                 }
+                ControlUpdate::Clear => curve.reset(),
+                ControlUpdate::Keep => {}
             }
 
             match curve.step_1ms() {
                 Ok((dx, dy)) => {
-                    ctrl_makcu.move_xy(dx, dy);
+                    let (dx, dy) = ctrl_makcu.move_xy(dx, dy);
                     ctrl_telemetry.record_control_tick(
                         ctrl_makcu.is_firing(),
                         ctrl_makcu.is_connected(),
@@ -492,15 +554,10 @@ fn main() {
             frame_seq,
             received_at,
             sent_at_receive,
-            target: aim.map(|a| {
-                (
-                    a.track_id,
-                    ObservationTarget {
-                        error_px: a.error_px,
-                        counts_per_px: a.counts_per_px,
-                        full_width: a.full_width,
-                    },
-                )
+            target: aim.map(|a| ObservationTarget {
+                error_px: a.error_px,
+                counts_per_px: a.counts_per_px,
+                full_width: a.full_width,
             }),
         };
         if let Ok(mut guard) = shared.lock() {

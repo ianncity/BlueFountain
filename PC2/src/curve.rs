@@ -305,6 +305,51 @@ mod tests {
 
     #[test]
     #[ignore = "loads bundled abcurves library"]
+    fn late_inference_with_intermittent_detections_still_moves() {
+        use crate::makcu_out::SentCounts;
+        use crate::{ControlFrames, ControlUpdate, SharedSnapshot};
+        use std::time::{Duration, Instant};
+
+        prepare_test_abcurves_lib();
+        let model = CurveSession::load_model(16, None).unwrap();
+        let mut planner = CurveSession::create_planner(&model, 7).unwrap();
+        let mut curve = CurveSession::new(&mut planner, CurveConfig::default()).unwrap();
+        let mut frames = ControlFrames::default();
+        let mut x = 0;
+        let start = Instant::now();
+        let mut snapshot = None;
+        for ms in 0..250 {
+            let now = start + Duration::from_millis(210 + ms);
+            if ms % 33 == 0 {
+                snapshot = Some(SharedSnapshot {
+                    frame_seq: ms / 33,
+                    received_at: now - Duration::from_millis(210),
+                    sent_at_receive: SentCounts::default(),
+                    target: (ms % 66 == 0 && ms < 180).then(|| ObservationTarget {
+                        error_px: Point::new(160.0 - x as f32 / 1.5, 0.0),
+                        counts_per_px: Point::new(1.5, 1.5),
+                        full_width: 2560,
+                    }),
+                });
+            }
+            match frames.update(snapshot, now) {
+                ControlUpdate::Observe(target, _) => curve.observe(target, (0, 0)).unwrap(),
+                ControlUpdate::Clear => curve.reset(),
+                ControlUpdate::Keep => {}
+            }
+            let (dx, _) = curve.step_1ms().unwrap();
+            x += dx;
+            if ms == 131 {
+                assert!(x > 40, "intermittent detections should have produced a flick, got {x} counts");
+            }
+            if ms >= 231 {
+                assert_eq!(dx, 0, "a third consecutive miss clears pending movement");
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "loads bundled abcurves library"]
     fn delayed_frames_do_not_reapply_emitted_mouse_movement() {
         prepare_test_abcurves_lib();
         let model = CurveSession::load_model(16, None).unwrap();
