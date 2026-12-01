@@ -298,6 +298,10 @@ fn main() {
     let ctrl_cfg = cfg.curve.clone();
     let control_thread = thread::spawn(move || {
         keep_thread_awake();
+        #[cfg(not(windows))]
+        unsafe {
+            libc::prctl(libc::PR_SET_TIMERSLACK, 1, 0, 0, 0);
+        }
         let seed = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(7, |d| (d.as_nanos() as u64) | 1);
@@ -341,8 +345,8 @@ fn main() {
             let now = Instant::now();
             if now < next_tick {
                 let rem = next_tick - now;
-                if rem > Duration::from_micros(1500) {
-                    thread::sleep(rem - Duration::from_micros(500));
+                if rem > Duration::from_micros(1600) {
+                    thread::sleep(rem - Duration::from_micros(850));
                 }
                 while Instant::now() < next_tick {
                     std::hint::spin_loop();

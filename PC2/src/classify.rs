@@ -436,6 +436,45 @@ fn short_probe_err(e: &str) -> &str {
 }
 
 #[cfg(not(windows))]
+fn build_ov_gpu_session(
+    env: &Environment,
+    gpu_model: &Path,
+    cache: &str,
+    tuned: bool,
+) -> Result<Session, String> {
+    let mut ov = ort::ep::OpenVINO::default()
+        .with_device_type("GPU")
+        .with_precision("FP16")
+        .with_num_streams(1)
+        .with_cache_dir(cache);
+    if tuned {
+        ov = ov.with_opencl_throttling(false);
+    }
+    let gpu_ep = ov.build().error_on_failure();
+    let mut sb = Session::builder(env)
+        .map_err(|e| format!("Session::builder: {e}"))?
+        .with_optimization_level(GraphOptimizationLevel::Disable)
+        .map_err(|e| format!("opt disable: {e}"))?
+        .with_parallel_execution(false)
+        .map_err(|e| format!("{e}"))?
+        .with_inter_threads(1)
+        .map_err(|e| format!("{e}"))?
+        .with_intra_threads(1)
+        .map_err(|e| format!("{e}"))?;
+    if tuned {
+        let ov_lat_cfg =
+            r#"{"GPU":{"PERFORMANCE_HINT":"LATENCY","GPU_ENABLE_LOOP_UNROLLING":"YES"}}"#;
+        sb = sb
+            .with_config_entry("ep.openvinoexecutionprovider.load_config", ov_lat_cfg)
+            .map_err(|e| format!("{e}"))?;
+    }
+    sb.with_execution_providers([gpu_ep])
+        .map_err(|e| format!("{e}"))?
+        .commit_from_file(gpu_model)
+        .map_err(|e| format!("{e}"))
+}
+
+#[cfg(not(windows))]
 fn open_best_linux_detector(
     env: &Environment,
     model_path: &Path,
@@ -468,31 +507,9 @@ fn open_best_linux_detector(
         let _ = std::fs::create_dir_all(&cache);
         let gpu_models = gpu_candidate_models(model_path);
         'ov_gpu: for (gpu_model, prec_tag) in &gpu_models {
-            let gpu_ep = ort::ep::OpenVINO::default()
-                .with_device_type("GPU")
-                .with_precision("FP16")
-                .with_opencl_throttling(false)
-                .with_num_streams(1)
-                .with_cache_dir(&cache)
-                .build()
-                .error_on_failure();
-            let ov_lat_cfg = r#"{"GPU":{"PERFORMANCE_HINT":"LATENCY","GPU_ENABLE_LOOP_UNROLLING":"YES","GPU_HOST_TASK_PRIORITY":"HIGH","GPU_QUEUE_PRIORITY":"HIGH"}}"#;
-            match Session::builder(env)
-                .map_err(|e| format!("Session::builder: {e}"))
-                .and_then(|b| {
-                    b.with_optimization_level(GraphOptimizationLevel::Disable)
-                        .map_err(|e| format!("opt disable: {e}"))
-                })
-                .and_then(|b| b.with_parallel_execution(false).map_err(|e| format!("{e}")))
-                .and_then(|b| b.with_inter_threads(1).map_err(|e| format!("{e}")))
-                .and_then(|b| b.with_intra_threads(1).map_err(|e| format!("{e}")))
-                .and_then(|b| {
-                    b.with_config_entry("ep.openvinoexecutionprovider.load_config", ov_lat_cfg)
-                        .map_err(|e| format!("{e}"))
-                })
-                .and_then(|b| b.with_execution_providers([gpu_ep]).map_err(|e| format!("{e}")))
-                .and_then(|mut b| b.commit_from_file(gpu_model).map_err(|e| format!("{e}")))
-            {
+            let sess_res = build_ov_gpu_session(env, gpu_model, &cache, true)
+                .or_else(|_| build_ov_gpu_session(env, gpu_model, &cache, false));
+            match sess_res {
                 Ok(session) => {
                     let mut det = make_detector(session, "OpenVINO GPU", String::new(), side, cfg);
                     match warmup_and_measure_us(&mut det, &warmup, 2, cfg) {

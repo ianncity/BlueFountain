@@ -71,4 +71,8 @@ PY
 echo "[3/3] Verifying OpenCL GPU detection & /dev/dri permissions:"
 clinfo -l || true
 ls -l /dev/dri/renderD* 2>/dev/null || true
-echo "Done. Log out and back in once if render/video group was newly added (or run 'newgrp render'), then run ./pc2_controller"
+if ls /dev/dri/renderD* >/dev/null 2>&1 && ! id -nG "$USER" | grep -qw render; then
+  echo "IMPORTANT: GPU render group not active in this shell yet. Run 'newgrp render' (or log out and back in), then run ./pc2_controller"
+else
+  echo "Done. Run ./pc2_controller"
+fi

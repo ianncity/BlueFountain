@@ -51,8 +51,8 @@ port = "auto"
 gate_button = "right"
 # Physical mouse X/Y passthrough sensitivity scale % while running (1..=255, 100 = 1:1 untouched):
 mouse_scale = 100
-# Optional forced clone polling rate in Hz (0 = native mouse descriptor interval, 1..=1000 = override):
-force_poll_hz = 0
+# Forced clone polling rate in Hz (0 = native mouse descriptor interval, 1..=1000 = override):
+force_poll_hz = 1000
 
 [diagnostics]
 # Live PC2-only terminal telemetry (RAM/CPU/FPS/timing); never runs on PC1:

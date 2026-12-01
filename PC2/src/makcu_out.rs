@@ -6,8 +6,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use medius::{
-    Blanket, Button, CatchFilter, Class, Device, DeviceKind, Direction, Input, InputStream,
-    LOCK_SCALE_PASS, StreamCloser, Usage, find_medius,
+    Blanket, Button, CatchFilter, Class, Device, DeviceKind, Direction, EmitPace, Input,
+    InputStream, LOCK_SCALE_PASS, StreamCloser, Usage, find_medius,
 };
 
 use crate::config::MakcuConfig;
@@ -186,8 +186,12 @@ fn apply_forced_poll_rate(dev: &Device, force_poll_hz: u16) -> Result<(), String
             .map_err(|e| format!("Medius allow_imperfect_clones failed: {e}"))?;
         recloned = true;
     }
-    if emit.force_hz != Some(force_poll_hz) {
-        dev.set_emit_pace(emit.mode, Some(force_poll_hz))
+    let pace = match emit.mode {
+        EmitPace::Fixed(h) if h < force_poll_hz => EmitPace::Interval,
+        other => other,
+    };
+    if emit.force_hz != Some(force_poll_hz) || pace != emit.mode {
+        dev.set_emit_pace(pace, Some(force_poll_hz))
             .map_err(|e| format!("Medius set_emit_pace(force_hz={force_poll_hz}) failed: {e}"))?;
         recloned = true;
     }
