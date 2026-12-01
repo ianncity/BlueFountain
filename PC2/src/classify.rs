@@ -1,12 +1,16 @@
-//! DirectML ONNX YOLO26 inference, 6-class NMS, hysteresis thresholding, and body grouping.
+//! GPU-accelerated ONNX YOLO26 inference (DirectML on Windows, WebGPU/Vulkan on Linux, CPU fallback),
+//! 6-class NMS, hysteresis thresholding, and body grouping.
 
 use std::path::Path;
 use std::sync::OnceLock;
 
 use ort::environment::Environment;
+#[cfg(windows)]
 use ort::ep::directml::PerformancePreference;
+#[cfg(not(windows))]
+use ort::ep::webgpu::DawnBackendType;
 use ort::session::Session;
-use ort::session::builder::GraphOptimizationLevel;
+use ort::session::builder::{GraphOptimizationLevel, SessionBuilder};
 use ort::value::TensorRef;
 
 use crate::config::DetectionConfig;
@@ -106,40 +110,52 @@ fn ort_env() -> Result<&'static Environment, String> {
     }
 }
 
+fn build_base_session(env: &Environment, infer_threads: usize) -> Result<SessionBuilder, String> {
+    Session::builder(env)
+        .map_err(|e| format!("Session::builder: {e}"))?
+        .with_optimization_level(GraphOptimizationLevel::Level3)
+        .map_err(|e| format!("opt level: {e}"))?
+        .with_parallel_execution(false)
+        .map_err(|e| format!("sequential execution mode: {e}"))?
+        .with_intra_threads(infer_threads)
+        .map_err(|e| format!("intra threads: {e}"))
+}
+
+fn build_gpu_ep() -> (&'static str, ort::ep::ExecutionProviderDispatch) {
+    #[cfg(windows)]
+    {
+        let ep = ort::ep::DirectML::default()
+            .with_performance_preference(PerformancePreference::HighPerformance)
+            .build();
+        ("DirectML", ep)
+    }
+    #[cfg(not(windows))]
+    {
+        let ep = ort::ep::WebGPU::default()
+            .with_dawn_backend_type(DawnBackendType::Vulkan)
+            .build();
+        ("WebGPU/Vulkan", ep)
+    }
+}
+
 impl Detector {
-    /// Opens the exported 6-class YOLO26 model on DirectML GPU (HighPerformance preference,
-    /// picking discrete or integrated Intel/AMD GPU cleanly with CPU fallback if needed).
+    /// Opens the exported 6-class YOLO26 model on the platform GPU EP (DirectML on Windows,
+    /// WebGPU/Vulkan on Linux) with CPU fallback, then runs warmup frames to compile kernels.
     pub fn open(model_path: &Path, side: usize, cfg: &DetectionConfig) -> Result<Self, String> {
         if !model_path.exists() {
             return Err(format!("ONNX model not found: {}", model_path.display()));
         }
         let env = ort_env()?;
-        let ep = ort::ep::DirectML::default()
-            .with_performance_preference(PerformancePreference::HighPerformance)
-            .build();
-        let session = match Session::builder(env)
-            .map_err(|e| format!("Session::builder: {e}"))?
-            .with_optimization_level(GraphOptimizationLevel::Level3)
-            .map_err(|e| format!("opt level: {e}"))?
-            .with_parallel_execution(false)
-            .map_err(|e| format!("sequential execution mode: {e}"))?
-            .with_intra_threads(cfg.infer_threads)
-            .map_err(|e| format!("intra threads: {e}"))?
+        let (ep_name, ep) = build_gpu_ep();
+        let session = match build_base_session(env, cfg.infer_threads)?
             .with_execution_providers([ep])
-            .map_err(|e| format!("DirectML EP: {e}"))?
+            .map_err(|e| format!("{ep_name} EP: {e}"))?
             .commit_from_file(model_path)
         {
             Ok(s) => s,
-            Err(dml_err) => {
-                eprintln!("DirectML EP init failed ({dml_err}); falling back to CPU");
-                Session::builder(env)
-                    .map_err(|e| format!("Session::builder: {e}"))?
-                    .with_optimization_level(GraphOptimizationLevel::Level3)
-                    .map_err(|e| format!("opt level: {e}"))?
-                    .with_parallel_execution(false)
-                    .map_err(|e| format!("sequential execution mode: {e}"))?
-                    .with_intra_threads(cfg.infer_threads)
-                    .map_err(|e| format!("intra threads: {e}"))?
+            Err(ep_err) => {
+                eprintln!("{ep_name} EP init failed ({ep_err}); falling back to CPU");
+                build_base_session(env, cfg.infer_threads)?
                     .commit_from_file(model_path)
                     .map_err(|e| format!("load {}: {e}", model_path.display()))?
             }
@@ -158,7 +174,7 @@ impl Detector {
             parts: Vec::with_capacity(128),
             gate: ThresholdGate::new(cfg.base_conf, cfg.relaxed_conf, cfg.relax_frames),
         };
-        // Pre-compile DirectML DX12 shaders/metacommands at startup to eliminate first-frame stalls.
+        // Pre-compile GPU kernels/shaders at startup to eliminate first-frame stalls.
         let warmup = vec![0u8; 3 * side * side];
         for _ in 0..2 {
             let _ = det.detect(&warmup, side);
@@ -558,13 +574,13 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "loads bundled DirectML detector.onnx"]
-    fn detector_onnx_runs_directml_inference_on_blank_frame() {
+    #[ignore = "loads bundled detector.onnx"]
+    fn detector_onnx_runs_inference_on_blank_frame() {
         let model = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("model")
             .join("detector.onnx");
         let mut det = Detector::open(&model, 736, &DetectionConfig::default())
-            .expect("open DirectML detector");
+            .expect("open ONNX detector");
         let blank = vec![0u8; 736 * 736 * 3];
         let _ = det.detect(&blank, 736).expect("warmup inference");
         let t0 = std::time::Instant::now();
@@ -574,7 +590,7 @@ mod tests {
             last_empty = out.bodies.is_empty();
         }
         let avg_ms = t0.elapsed().as_secs_f64() * 1000.0 / 10.0;
-        eprintln!("DirectML 736x736 infer avg: {avg_ms:.2} ms");
+        eprintln!("ONNX 736x736 infer avg: {avg_ms:.2} ms");
         assert!(last_empty);
     }
 }

@@ -1,7 +1,7 @@
-//! PC2 Inference & Control Host (Windows 10 Laptop):
-//! 3 pipelined RAM-only threads optimized for Intel iGPU + multi-hour uptime:
-//! 1) UDP RX thread: non-blocking latest-frame-wins LZ4 decode into swap buffer
-//! 2) Vision thread: LUT/integer conditioning -> DirectML YOLO26 -> 10-frame memory
+//! PC2 Inference & Control Host (Windows & Ubuntu Linux):
+//! 3 pipelined RAM-only threads optimized for laptop iGPU + multi-hour uptime:
+//! 1) UDP RX thread: non-blocking latest-frame-wins JPEG/XOR-FEC decode into swap buffer
+//! 2) Vision thread: LUT/integer conditioning -> GPU YOLO26 -> 10-frame memory
 //! 3) 1 kHz Control thread: inter-frame predicted ABCurves planning -> 4 Mbaud MAKCU HID
 
 mod classify;
@@ -13,6 +13,7 @@ mod memory;
 mod net;
 mod types;
 
+#[cfg(windows)]
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -28,33 +29,77 @@ use memory::TemporalMemory;
 use net::{ReceivedMeta, UdpFrameReceiver};
 use types::Point;
 
+#[cfg(windows)]
 use windows::Win32::Media::{timeBeginPeriod, timeEndPeriod};
+#[cfg(windows)]
 use windows::Win32::System::Console::SetConsoleCtrlHandler;
+#[cfg(windows)]
 use windows::Win32::System::Power::{ES_CONTINUOUS, ES_SYSTEM_REQUIRED, SetThreadExecutionState};
+#[cfg(windows)]
 use windows::core::BOOL;
 
 static RUNNING: AtomicBool = AtomicBool::new(true);
 
+#[cfg(windows)]
 unsafe extern "system" fn ctrl_handler(_ctrl_type: u32) -> BOOL {
     RUNNING.store(false, Ordering::SeqCst);
     BOOL(1)
 }
 
-/// Prevents Windows 10 sleep and ensures 1 ms timer resolution while `pc2_controller` is open.
+#[cfg(unix)]
+extern "C" fn sig_handler(_sig: libc::c_int) {
+    RUNNING.store(false, Ordering::SeqCst);
+}
+
+fn install_signal_handler() {
+    #[cfg(windows)]
+    unsafe {
+        let _ = SetConsoleCtrlHandler(Some(ctrl_handler), true);
+    }
+    #[cfg(unix)]
+    unsafe {
+        let handler = sig_handler as *const () as libc::sighandler_t;
+        libc::signal(libc::SIGINT, handler);
+        libc::signal(libc::SIGTERM, handler);
+    }
+}
+
+#[cfg(not(windows))]
+fn set_low_timer_slack() {
+    #[cfg(target_os = "linux")]
+    unsafe {
+        let _ = libc::prctl(libc::PR_SET_TIMERSLACK, 1, 0, 0, 0);
+    }
+}
+
+fn keep_thread_awake() {
+    #[cfg(windows)]
+    unsafe {
+        SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED);
+    }
+    #[cfg(not(windows))]
+    set_low_timer_slack();
+}
+
+/// Ensures crisp ~1 ms wakeups (and keeps Windows laptops awake) while `pc2_controller` is open.
 struct LaptopRuntimeGuard;
 
 impl LaptopRuntimeGuard {
     fn enter() -> Self {
+        #[cfg(windows)]
         unsafe {
             timeBeginPeriod(1);
             SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED);
         }
+        #[cfg(not(windows))]
+        set_low_timer_slack();
         Self
     }
 }
 
 impl Drop for LaptopRuntimeGuard {
     fn drop(&mut self) {
+        #[cfg(windows)]
         unsafe {
             SetThreadExecutionState(ES_CONTINUOUS);
             timeEndPeriod(1);
@@ -69,7 +114,7 @@ struct SharedSnapshot {
     target: Option<ObservationTarget>,
 }
 
-/// Double-buffered slot decoupling UDP/LZ4 decode from DirectML GPU execution.
+/// Double-buffered slot decoupling UDP/JPEG decode from GPU ONNX execution.
 struct LatestFrameMailbox {
     state: Mutex<MailboxInner>,
     ready: Condvar,
@@ -120,6 +165,7 @@ impl LatestFrameMailbox {
     }
 }
 
+#[cfg(windows)]
 fn ensure_abcurves_dll_env(cfg: &Config, cfg_path: Option<&std::path::Path>) {
     if std::env::var_os("ABCURVES_LIBRARY").is_some() {
         return;
@@ -138,6 +184,9 @@ fn ensure_abcurves_dll_env(cfg: &Config, cfg_path: Option<&std::path::Path>) {
     }
 }
 
+#[cfg(not(windows))]
+fn ensure_abcurves_dll_env(_cfg: &Config, _cfg_path: Option<&std::path::Path>) {}
+
 fn fatal_exit(msg: &str) -> ! {
     eprintln!("FATAL: {msg}");
     thread::sleep(Duration::from_secs(4));
@@ -146,9 +195,7 @@ fn fatal_exit(msg: &str) -> ! {
 
 fn main() {
     let (cfg, cfg_path) = Config::load();
-    unsafe {
-        let _ = SetConsoleCtrlHandler(Some(ctrl_handler), true);
-    }
+    install_signal_handler();
     let _runtime_guard = LaptopRuntimeGuard::enter();
     ensure_abcurves_dll_env(&cfg, cfg_path.as_deref());
 
@@ -158,7 +205,7 @@ fn main() {
         Err(e) => fatal_exit(&format!("Detector init failed: {e}")),
     };
 
-    let ab_model = match CurveSession::load_model(cfg.curve.commitment_ms) {
+    let ab_model = match CurveSession::load_model(cfg.curve.commitment_ms, cfg_path.as_deref()) {
         Ok(m) => m,
         Err(e) => fatal_exit(&format!("ABCurves init failed: {e}")),
     };
@@ -216,7 +263,7 @@ fn main() {
     let ctrl_makcu = Arc::clone(&makcu);
     let ctrl_cfg = cfg.curve.clone();
     let control_thread = thread::spawn(move || {
-        unsafe { SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED) };
+        keep_thread_awake();
         let seed = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(7, |d| (d.as_nanos() as u64) | 1);
@@ -311,7 +358,7 @@ fn main() {
         }
     });
 
-    // Main Thread: RAM conditioning -> DirectML YOLO26 -> 10-frame memory.
+    // Main Thread: RAM conditioning -> GPU YOLO26 -> 10-frame memory.
     let mut rgb = vec![0u8; raw_bytes];
     let mut grade_ws = GradeWorkspace::new(side);
     let mut memory = TemporalMemory::new(
@@ -332,7 +379,7 @@ fn main() {
         let Some(meta) = mailbox.take_swap(&mut rgb, Duration::from_millis(50)) else {
             continue;
         };
-        // Snapshot HID counts right on frame pickup (before DirectML latency) for accurate CMC seeding.
+        // Snapshot HID counts right on frame pickup (before GPU inference latency) for accurate CMC seeding.
         let sent = makcu.take_sent_counts();
 
         let gated = makcu.is_gate_held();

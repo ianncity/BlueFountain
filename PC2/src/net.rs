@@ -2,9 +2,13 @@
 
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
+#[cfg(unix)]
+use std::os::fd::AsRawFd;
+#[cfg(windows)]
 use std::os::windows::io::AsRawSocket;
 use std::time::{Duration, Instant};
 
+#[cfg(windows)]
 use windows::Win32::Networking::WinSock::{SOCKET, SOL_SOCKET, SO_RCVBUF, setsockopt};
 use zune_core::bytestream::ZCursor;
 use zune_core::colorspace::ColorSpace;
@@ -443,10 +447,23 @@ fn decode_lz4_into(src: &[u8], dst: &mut [u8]) -> bool {
 }
 
 fn set_recv_buffer_size(socket: &UdpSocket, bytes: i32) {
-    let raw = SOCKET(socket.as_raw_socket() as usize);
-    let val = bytes.to_ne_bytes();
+    #[cfg(windows)]
+    {
+        let raw = SOCKET(socket.as_raw_socket() as usize);
+        let val = bytes.to_ne_bytes();
+        unsafe {
+            let _ = setsockopt(raw, SOL_SOCKET, SO_RCVBUF, Some(&val));
+        }
+    }
+    #[cfg(unix)]
     unsafe {
-        let _ = setsockopt(raw, SOL_SOCKET, SO_RCVBUF, Some(&val));
+        let _ = libc::setsockopt(
+            socket.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_RCVBUF,
+            &bytes as *const i32 as *const libc::c_void,
+            std::mem::size_of::<i32>() as libc::socklen_t,
+        );
     }
 }
 

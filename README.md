@@ -4,15 +4,15 @@ Dual-PC real-time vision, per-tracklet temporal memory, ABCurves motion planning
 
 ## Repository Layout
 
-- **`release/`** — Ready-to-run binary bundles committed directly in the repo (`release/DisplayHelper/` and `release/PC2/`) containing compiled `.exe`s, DLLs, configs, and `model/detector.onnx`.
+- **`release/`** — Ready-to-run binary bundles committed directly in the repo (`release/DisplayHelper/`, `release/PC2/` for Windows, and `release/PC2-ubuntu/` for Ubuntu 24.04+ x86_64) containing compiled binaries, shared libraries, configs, `abcurves_models/`, and `model/detector.onnx`.
 - **`DisplayHelper/`** — Game-PC display helper (`display_helper.exe`, ~240 KB standalone).
   - DXGI Desktop Duplication (`IDXGIOutput5::DuplicateOutput1` / `IDXGIOutputDuplication`), center `736×736` crop, `4:4:4` JPEG (`quality = 90`, ~20 Mbps @ 30 Hz) MTU-safe `"BF02"` UDP chunks with XOR parity FEC.
   - Strictly RAM-only: zero disk writes, zero overlays/hooks, zero mouse/input crates or APIs.
-- **`PC2/`** — Inference & control host (`pc2_controller.exe`) for a Windows 10 laptop.
-  - Prevents OS sleep while open (`SetThreadExecutionState`).
-  - Reassembles `"BF02"` UDP frames (`zune-jpeg` SIMD `4:4:4` decode + legacy LZ4 support) with XOR FEC recovery, applies PC2-side image conditioning (`CAS 0.25`, `contrast 1.15`, `saturation 1.22`), and runs 6-class YOLO26 (`head`, `torso`, `legs`, `alibi`, `kill`, `dead`) via DirectML (`PC2/model/detector.onnx`).
+- **`PC2/`** — Cross-platform inference & control host (`pc2_controller.exe` on Windows, `pc2_controller` on Ubuntu Linux).
+  - Prevents OS sleep on Windows (`SetThreadExecutionState`) and sets 1 ns timer slack on Linux (`PR_SET_TIMERSLACK`).
+  - Reassembles `"BF02"` UDP frames (`zune-jpeg` SIMD `4:4:4` decode + legacy LZ4 support) with XOR FEC recovery, applies PC2-side image conditioning (`CAS 0.25`, `contrast 1.15`, `saturation 1.22`), and runs 6-class YOLO26 (`head`, `torso`, `legs`, `alibi`, `kill`, `dead`) via DirectML on Windows or WebGPU/Vulkan (`libwebgpu_dawn.so`, with automatic CPU fallback) on Linux.
   - **10-frame per-tracklet memory (`PC2/src/memory.rs`):** 2-level sub-pixel masked CMC, `OneEuroFilter` smoothing, manual target switching, crosshair-gated 1–4 frame `kill` pulse & vanished-corpse isolation, closest-visible-part (`legs`/`torso`) -> `154–196 ms` head migration, firing calibration freeze, and online X/Y `counts_per_pixel` adaptation.
-  - **Motion & Hardware (`PC2/src/curve.rs`, `PC2/src/makcu_out.rs`):** Pure `abcurves.dll` (`dexmEl/ABCurves-Lib` Continuous Planner, `16 ms` commitment) at 1 kHz over a **MAKCU** board at `4,000,000` baud gated by Right Mouse Button hold.
+  - **Motion & Hardware (`PC2/src/curve.rs`, `PC2/src/makcu_out.rs`):** Pure `ABCurves` (`dexmEl/ABCurves-Lib` Continuous Planner, `16 ms` commitment — `abcurves.dll` embedded model on Windows, `libabcurves.so.1` + `abcurves_models/` on Linux) at 1 kHz over a **MAKCU** board at `4,000,000` baud gated by Right Mouse Button hold.
 
 ## Quick Setup
 
@@ -21,7 +21,7 @@ Copy `release/DisplayHelper/` (`display_helper.exe` + `display_helper.toml`) to 
 
 - **Fullscreen capture:** Keep Windows **Fullscreen Optimizations** enabled (default on Windows 10/11 — do not tick *"Disable fullscreen optimizations"* in the game `.exe` compatibility properties, or legacy Exclusive Fullscreen bypasses DWM and causes `DXGI_ERROR_ACCESS_LOST` on Desktop Duplication). `display_helper.exe` supports `DuplicateOutput1` (8-bit/10-bit/HDR fullscreen) and Borderless Windowed with automatic mode-switch recovery.
 
-### 2. PC2 (Windows 10 Laptop)
+### 2. PC2 (Windows Laptop)
 Ensure Windows stays active when the lid is closed (one-time power config):
 ```powershell
 powercfg /setacvalueindex SCHEME_CURRENT SUB_BUTTONS LIDACTION 0
@@ -29,3 +29,26 @@ powercfg /setdcvalueindex SCHEME_CURRENT SUB_BUTTONS LIDACTION 0
 powercfg /setactive SCHEME_CURRENT
 ```
 Set your mouse's polling rate to **`1000 Hz`** (saved to onboard memory), plug the mouse through the **MAKCU** board connected to PC2, copy `release/PC2/` (`pc2_controller.exe`, `abcurves.dll`, `DirectML.dll`, `pc2.toml`, and `model/detector.onnx`) to PC2, and run `pc2_controller.exe` (allow Windows Firewall Private-network UDP port `29736` on PC2 for auto-discovery).
+
+### 3. PC2 (Ubuntu Linux Laptop, 24.04+ x86_64)
+1. **Grant serial access for MAKCU (`/dev/ttyACM*`):**
+   ```bash
+   sudo usermod -aG dialout "$USER"
+   ```
+   Log out and back in once so `/dev/ttyACM0` opens without `sudo`.
+2. **Allow UDP port `29736` (if `ufw` is enabled):**
+   ```bash
+   sudo ufw allow 29736/udp
+   ```
+3. **Ensure Vulkan runtime (preinstalled on Ubuntu Desktop; minimal installs only):**
+   ```bash
+   sudo apt install -y libvulkan1 mesa-vulkan-drivers
+   ```
+4. **Run `release/PC2-ubuntu/`:**
+   Copy `release/PC2-ubuntu/` (`pc2_controller`, `libwebgpu_dawn.so`, `libabcurves.so.1`, `abcurves_models/`, `pc2.toml`, `model/detector.onnx`) to the Ubuntu laptop, set mouse polling to **`1000 Hz`** (onboard memory) plugged through **MAKCU**, and start it:
+   ```bash
+   cd PC2-ubuntu
+   chmod +x pc2_controller libabcurves.so.1 libwebgpu_dawn.so   # if copied via USB/Windows
+   systemd-inhibit --what=handle-lid-switch:sleep:idle ./pc2_controller
+   ```
+   *(To build from source on Ubuntu: `sudo apt install pkg-config libudev-dev` and run `cargo build --release` in `PC2/` — prebuilt `PC2/vendor/abcurves/lib/linux-x64/libabcurves.so` and `models/` are already included.)*

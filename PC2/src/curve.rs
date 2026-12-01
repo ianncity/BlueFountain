@@ -1,6 +1,7 @@
 //! ABCurves ContinuousPlanner integration with inter-frame smooth tracking & 1 kHz stepping.
 
 use std::collections::VecDeque;
+use std::path::{Path, PathBuf};
 
 use abcurves_native::{
     COMMON_RADIANS_PER_COUNT, Model, ObservationOrdering, Planner, PlannerOptions, Sample,
@@ -36,11 +37,56 @@ pub struct CurveSession<'a> {
     last_full_width: u16,
 }
 
+fn external_model_dirs(commitment_ms: u32, config_path: Option<&Path>) -> Vec<PathBuf> {
+    let tag = format!("{commitment_ms}ms");
+    let mut dirs = Vec::new();
+    let push_base = |out: &mut Vec<PathBuf>, base: &Path| {
+        out.push(base.join("abcurves_models").join(&tag));
+        out.push(base.join("vendor/abcurves/models").join(&tag));
+        out.push(base.join("models").join(&tag));
+        out.push(base.join(&tag));
+    };
+    if let Some(cfg_dir) = config_path.and_then(|cp| cp.parent()) {
+        push_base(&mut dirs, cfg_dir);
+    }
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(exe_dir) = exe.parent()
+    {
+        push_base(&mut dirs, exe_dir);
+    }
+    push_base(&mut dirs, Path::new("."));
+    #[cfg(test)]
+    push_base(&mut dirs, Path::new(env!("CARGO_MANIFEST_DIR")));
+    dirs
+}
+
 impl<'a> CurveSession<'a> {
-    /// Loads the embedded ABCurves model (`8`, `16`, or `32` ms).
-    pub fn load_model(commitment_ms: u32) -> Result<Model, String> {
-        Model::embedded(commitment_ms)
-            .map_err(|e| format!("ABCurves Model::embedded({commitment_ms}): {e}"))
+    /// Loads the ABCurves model (`8`, `16`, or `32` ms): uses the embedded resource on Windows
+    /// (with external directory fallback) and external model directories on Linux.
+    pub fn load_model(commitment_ms: u32, config_path: Option<&Path>) -> Result<Model, String> {
+        #[cfg(windows)]
+        let embedded_err = match Model::embedded(commitment_ms) {
+            Ok(model) => return Ok(model),
+            Err(e) => Some(format!("embedded: {e}")),
+        };
+        #[cfg(not(windows))]
+        let embedded_err: Option<String> = None;
+
+        let dirs = external_model_dirs(commitment_ms, config_path);
+        for dir in &dirs {
+            if dir.join("manifest.json").is_file() && dir.join("model.abcmodel").is_file() {
+                return Model::load(dir).map_err(|e| {
+                    format!("ABCurves Model::load({commitment_ms}ms at {}): {e}", dir.display())
+                });
+            }
+        }
+
+        let searched: Vec<String> = dirs.iter().map(|d| d.display().to_string()).collect();
+        Err(format!(
+            "ABCurves {commitment_ms}ms model not found (tried{} dirs: {})",
+            embedded_err.map_or_else(String::new, |e| format!(" {e};")),
+            searched.join(", ")
+        ))
     }
 
     /// Creates a reusable `Planner`.
@@ -238,14 +284,21 @@ mod tests {
         assert!((expected_dev_y + 80.0).abs() < 2.0, "got {expected_dev_y}");
     }
 
-    #[test]
-    #[ignore = "loads bundled abcurves.dll"]
-    fn abcurves_dll_plans_1ms_steps_for_target() {
-        let dll = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("abcurves.dll");
-        assert!(dll.exists(), "missing {}", dll.display());
-        unsafe { std::env::set_var("ABCURVES_LIBRARY", &dll) };
+    fn prepare_test_abcurves_lib() {
+        #[cfg(windows)]
+        {
+            let dll = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("abcurves.dll");
+            assert!(dll.exists(), "missing {}", dll.display());
+            unsafe { std::env::set_var("ABCURVES_LIBRARY", &dll) };
+        }
+    }
 
-        let model = CurveSession::load_model(16).expect("load 16ms embedded model");
+    #[test]
+    #[ignore = "loads bundled abcurves library"]
+    fn abcurves_dll_plans_1ms_steps_for_target() {
+        prepare_test_abcurves_lib();
+
+        let model = CurveSession::load_model(16, None).expect("load 16ms model");
         let mut planner = CurveSession::create_planner(&model, 7).expect("create planner");
         let mut session =
             CurveSession::new(&mut planner, CurveConfig::default()).expect("controller");
@@ -281,13 +334,11 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "loads bundled abcurves.dll"]
+    #[ignore = "loads bundled abcurves library"]
     fn abcurves_dll_continuously_tracks_moving_target_at_30hz_frames() {
-        let dll = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("abcurves.dll");
-        assert!(dll.exists(), "missing {}", dll.display());
-        unsafe { std::env::set_var("ABCURVES_LIBRARY", &dll) };
+        prepare_test_abcurves_lib();
 
-        let model = CurveSession::load_model(16).expect("load 16ms embedded model");
+        let model = CurveSession::load_model(16, None).expect("load 16ms model");
         let mut planner = CurveSession::create_planner(&model, 11).expect("create planner");
         let mut session =
             CurveSession::new(&mut planner, CurveConfig::default()).expect("controller");
@@ -338,13 +389,11 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "loads bundled abcurves.dll"]
+    #[ignore = "loads bundled abcurves library"]
     fn abcurves_dll_flicks_across_full_640_circle_humanlike() {
-        let dll = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("abcurves.dll");
-        assert!(dll.exists(), "missing {}", dll.display());
-        unsafe { std::env::set_var("ABCURVES_LIBRARY", &dll) };
+        prepare_test_abcurves_lib();
 
-        let model = CurveSession::load_model(16).expect("load 16ms embedded model");
+        let model = CurveSession::load_model(16, None).expect("load 16ms model");
         let mut planner = CurveSession::create_planner(&model, 19).expect("create planner");
         let mut session =
             CurveSession::new(&mut planner, CurveConfig::default()).expect("controller");
@@ -388,12 +437,11 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "loads bundled abcurves.dll"]
+    #[ignore = "loads bundled abcurves library"]
     fn abcurves_dll_idle_before_observe_returns_zero_without_advancing_clock() {
-        let dll = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("abcurves.dll");
-        unsafe { std::env::set_var("ABCURVES_LIBRARY", &dll) };
+        prepare_test_abcurves_lib();
 
-        let model = CurveSession::load_model(16).unwrap();
+        let model = CurveSession::load_model(16, None).unwrap();
         let mut planner = CurveSession::create_planner(&model, 23).unwrap();
         let mut session = CurveSession::new(&mut planner, CurveConfig::default()).unwrap();
 

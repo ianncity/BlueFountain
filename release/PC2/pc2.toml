@@ -4,7 +4,7 @@ listen_addr = "0.0.0.0:29736"
 side = 736
 
 [conditioning]
-# PC2-only RAM image conditioning applied before DirectML inference:
+# PC2-only RAM image conditioning applied before GPU ONNX inference:
 sharpen = 0.25          # Contrast Adaptive Sharpening (matches process.ps1 cas=0.25)
 contrast = 1.15         # Moderate local/global contrast boost (1.0 = neutral)
 saturation = 1.22       # Moderate saturation boost (1.0 = neutral)
@@ -34,7 +34,7 @@ max_acquire_px = 320.0
 init_counts_per_px = 1.15
 
 [curve]
-# Embedded ABCurves commitment interval in milliseconds (8, 16, or 32):
+# ABCurves commitment interval in milliseconds (8, 16, or 32):
 commitment_ms = 16
 # Nominal perspective HFOV seed in degrees for pixel->angular conversion (adaptive via X/Y scale):
 seed_hfov_deg = 83.0
@@ -45,7 +45,7 @@ lead_ms = 0.0
 max_lead_px = 36.0
 
 [makcu]
-# Serial COM port ("auto" for USB VID/PID discovery, or explicit e.g. "COM4"):
+# Serial port ("auto" for USB VID/PID discovery, or explicit e.g. "COM4" / "/dev/ttyACM0"):
 port = "auto"
 # Button holding gate read from MAKCU passthrough ("right", "left", "middle", "side1", "side2"):
 gate_button = "right"
