@@ -14,6 +14,7 @@ use crate::types::Point;
 pub struct StaticInfo {
     pub os_arch: &'static str,
     pub ep_backend: &'static str,
+    pub probe_note: String,
     pub listen_addr: String,
     pub model_name: String,
     pub side: u32,
@@ -662,10 +663,12 @@ pub fn render_panel(info: &StaticInfo, host: &HostSample, m: &WindowMetrics) -> 
          Model  : {mfps:5.1} fps | Infer {ims:5.1}ms (pk {pms:5.1}) | Grade {gms:4.1}ms | Loop {lms:5.1}ms | Conf {conf:.2}\n\
          Track  : {tgt_str} | Bodies {bodies} Heads {heads} | CPP ({cx:.2},{cy:.2}) | Hit {hit:3.0}%\n\
          MAKCU  : {makcu_state} ({port}) | Gate {gate_state} ({btn}) | Fire {fire_state} | Ctrl {chz:4.0} Hz d({dx:+},{dy:+})\n\
+         Probe  : {probe}\n\
          -----------------------------------------------------------------------------\n\
          Listen : {listen} | Model: {model} | Curve: {ms}ms | Ctrl+C to stop\n",
         os = info.os_arch,
         ep = info.ep_backend,
+        probe = info.probe_note,
         hcpu = host.host_cpu_pct,
         pcpu = host.proc_cpu_pct,
         cores = host.cores,
@@ -856,6 +859,7 @@ mod tests {
         let info = StaticInfo {
             os_arch: "TestOS",
             ep_backend: "DirectML",
+            probe_note: "DirectML (test)".to_owned(),
             listen_addr: "0.0.0.0:29736".to_owned(),
             model_name: "model/detector.onnx".to_owned(),
             side: 736,

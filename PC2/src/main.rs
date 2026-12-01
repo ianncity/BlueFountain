@@ -238,6 +238,7 @@ fn main() {
     let static_info = StaticInfo {
         os_arch: StaticInfo::os_label(),
         ep_backend: detector.backend_name(),
+        probe_note: detector.probe_note().to_owned(),
         listen_addr: cfg.network.listen_addr.clone(),
         model_name: cfg.detection.model_path.clone(),
         side: cfg.network.side,

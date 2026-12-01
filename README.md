@@ -41,15 +41,15 @@ Set your mouse's polling rate to **`1000 Hz`** (saved to onboard memory), plug t
    ```bash
    sudo ufw allow 29736/udp
    ```
-3. **Ensure Vulkan runtime (preinstalled on Ubuntu Desktop; minimal installs only):**
-   ```bash
-   sudo apt install -y libvulkan1 mesa-vulkan-drivers
-   ```
+3. **Ensure Vulkan / OpenCL GPU runtime:**
+   - Ubuntu Desktop includes `mesa-vulkan-drivers` (`libvulkan1`) out of the box.
+   - **Intel UHD / Iris / Arc iGPUs (including UHD 600 Celerons):** Run `./setup_intel_gpu.sh` inside `release/PC2-ubuntu/` once to install `intel-opencl-icd`, add `$USER` to `render`/`video` groups, and enable OpenVINO `GPU_FP16` hardware acceleration (`./openvino/`). *(Log out/in once if newly added to `render`/`video`.)*
 4. **Run `release/PC2-ubuntu/`:**
-   Copy `release/PC2-ubuntu/` (`pc2_controller`, `libonnxruntime.so`, `libabcurves.so.1`, `abcurves_models/`, `pc2.toml`, `model/detector.onnx`) to the Ubuntu laptop, set mouse polling to **`1000 Hz`** (onboard memory) plugged through **MAKCU**, and start it:
+   Copy `release/PC2-ubuntu/` (`pc2_controller`, `libonnxruntime.so`, `libabcurves.so.1`, `setup_intel_gpu.sh`, `abcurves_models/`, `pc2.toml`, `model/detector.onnx`) to the Ubuntu laptop, set mouse polling to **`1000 Hz`** (onboard memory) plugged through **MAKCU**, and start it:
    ```bash
    cd PC2-ubuntu
-   chmod +x pc2_controller libabcurves.so.1 libonnxruntime.so   # if copied via USB/Windows
+   chmod +x pc2_controller libabcurves.so.1 libonnxruntime.so setup_intel_gpu.sh   # if copied via USB/Windows
+   ./setup_intel_gpu.sh   # recommended on Intel UHD/Iris laptops for GPU FP16 acceleration
    systemd-inhibit --what=handle-lid-switch:sleep:idle ./pc2_controller
    ```
    *(To build from source on Ubuntu: `sudo apt install pkg-config libudev-dev` and run `cargo build --release` in `PC2/` — prebuilt `PC2/vendor/abcurves/lib/linux-x64/libabcurves.so` and `models/` are already included.)*

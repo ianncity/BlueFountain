@@ -12,7 +12,7 @@ use ort::environment::Environment;
 #[cfg(windows)]
 use ort::ep::directml::PerformancePreference;
 #[cfg(not(windows))]
-use ort::ep::webgpu::DawnBackendType;
+use ort::ep::webgpu::{BufferCacheMode, DawnBackendType, ValidationMode};
 use ort::session::Session;
 use ort::session::builder::{GraphOptimizationLevel, SessionBuilder};
 use ort::value::TensorRef;
@@ -100,6 +100,7 @@ impl ThresholdGate {
 pub struct Detector {
     session: Session,
     backend: &'static str,
+    probe_note: String,
     side: usize,
     input: Vec<f32>,
     norm_lut: [f32; 256],
@@ -108,17 +109,28 @@ pub struct Detector {
 }
 
 #[cfg(not(windows))]
-fn resolve_ort_dylib() -> std::path::PathBuf {
+fn resolve_ort_dylib() -> (std::path::PathBuf, bool) {
+    let is_ov_path = |p: &Path| {
+        p.to_string_lossy().contains("openvino")
+            || p.parent()
+                .is_some_and(|d| d.join("libopenvino_intel_gpu_plugin.so").is_file())
+    };
     if let Some(p) = std::env::var_os("ORT_DYLIB_PATH").filter(|s| !s.is_empty()) {
-        return std::path::PathBuf::from(p);
+        let pb = std::path::PathBuf::from(p);
+        let ov = is_ov_path(&pb);
+        return (pb, ov);
     }
     let mut candidates = Vec::new();
     if let Ok(exe) = std::env::current_exe()
         && let Some(dir) = exe.parent()
     {
+        candidates.push(dir.join("openvino/libonnxruntime.so.1.24.1"));
+        candidates.push(dir.join("openvino/libonnxruntime.so"));
         candidates.push(dir.join("libonnxruntime.so"));
         candidates.push(dir.join("libonnxruntime.so.1.27.0"));
     }
+    candidates.push(std::path::PathBuf::from("openvino/libonnxruntime.so.1.24.1"));
+    candidates.push(std::path::PathBuf::from("openvino/libonnxruntime.so"));
     candidates.push(std::path::PathBuf::from("libonnxruntime.so"));
     candidates.push(std::path::PathBuf::from("vendor/onnxruntime/linux-x64/libonnxruntime.so"));
     #[cfg(test)]
@@ -126,10 +138,17 @@ fn resolve_ort_dylib() -> std::path::PathBuf {
         std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../release/PC2-ubuntu/libonnxruntime.so"),
     );
-    candidates
-        .into_iter()
-        .find(|p| p.is_file())
-        .unwrap_or_else(|| std::path::PathBuf::from("libonnxruntime.so"))
+    if let Some(found) = candidates.into_iter().find(|p| p.is_file()) {
+        let ov = is_ov_path(&found);
+        return (found, ov);
+    }
+    (std::path::PathBuf::from("libonnxruntime.so"), false)
+}
+
+#[cfg(not(windows))]
+fn ort_runtime_info() -> &'static (std::path::PathBuf, bool) {
+    static INFO: OnceLock<(std::path::PathBuf, bool)> = OnceLock::new();
+    INFO.get_or_init(resolve_ort_dylib)
 }
 
 #[cfg(not(windows))]
@@ -186,12 +205,39 @@ fn ort_env() -> Result<&'static Environment, String> {
         #[cfg(not(windows))]
         let builder = {
             let _ = has_hardware_vulkan_icds();
-            ort::init_from(resolve_ort_dylib()).map_err(|e| format!("ort load_dynamic: {e}"))?
+            let (ref dylib, _) = *ort_runtime_info();
+            ort::init_from(dylib).map_err(|e| format!("ort load_dynamic ({}): {e}", dylib.display()))?
         };
         builder.build().map_err(|e| format!("ort init: {e}"))
     }) {
         Ok(env) => Ok(env),
         Err(e) => Err(e.clone()),
+    }
+}
+
+#[cfg(not(windows))]
+fn check_dri_access() -> Option<&'static str> {
+    let Ok(entries) = std::fs::read_dir("/dev/dri") else {
+        return Some("dri:none");
+    };
+    let mut saw_render = false;
+    for e in entries.flatten() {
+        let name = e.file_name();
+        if name.to_string_lossy().starts_with("renderD") {
+            saw_render = true;
+            if let Err(err) = std::fs::File::open(e.path()) {
+                if err.kind() == std::io::ErrorKind::PermissionDenied {
+                    return Some("dri:denied(usermod render,video)");
+                }
+            } else {
+                return None;
+            }
+        }
+    }
+    if saw_render {
+        Some("dri:unreadable")
+    } else {
+        Some("dri:no_render_node")
     }
 }
 
@@ -208,13 +254,18 @@ fn build_base_session(env: &Environment, infer_threads: usize) -> Result<Session
         .map_err(|e| format!("opt level: {e}"))?
         .with_parallel_execution(false)
         .map_err(|e| format!("sequential execution mode: {e}"))?
+        .with_inter_threads(1)
+        .map_err(|e| format!("inter threads: {e}"))?
         .with_intra_threads(infer_threads)
-        .map_err(|e| format!("intra threads: {e}"))
+        .map_err(|e| format!("intra threads: {e}"))?
+        .with_flush_to_zero()
+        .map_err(|e| format!("flush to zero: {e}"))
 }
 
 fn make_detector(
     session: Session,
     backend: &'static str,
+    probe_note: String,
     side: usize,
     cfg: &DetectionConfig,
 ) -> Detector {
@@ -225,6 +276,7 @@ fn make_detector(
     Detector {
         session,
         backend,
+        probe_note,
         side,
         input: vec![0.0f32; 3 * side * side],
         norm_lut,
@@ -251,17 +303,35 @@ fn warmup_and_measure_us(
 }
 
 #[cfg(not(windows))]
+fn ov_cache_path() -> String {
+    std::env::current_exe()
+        .ok()
+        .and_then(|e| e.parent().map(|d| d.join("ov_cache")))
+        .unwrap_or_else(|| std::path::PathBuf::from("ov_cache"))
+        .to_string_lossy()
+        .into_owned()
+}
+
+#[cfg(not(windows))]
 fn open_best_linux_detector(
     env: &Environment,
     model_path: &Path,
     side: usize,
     cfg: &DetectionConfig,
 ) -> Result<Detector, String> {
-    let hw_vulkan = has_hardware_vulkan_icds();
+    let (_, using_ov) = *ort_runtime_info();
+    let hw_vulkan = !using_ov && has_hardware_vulkan_icds();
     let cpu_threads = std::thread::available_parallelism()
-        .map_or(cfg.infer_threads, |n| n.get().saturating_sub(1).clamp(2, 6))
+        .map_or(cfg.infer_threads, |n| {
+            let k = n.get();
+            if k <= 4 { k } else { (k - 1).clamp(4, 6) }
+        })
         .max(cfg.infer_threads);
     let warmup = vec![0u8; 3 * side * side];
+    let mut notes = Vec::new();
+    if let Some(dri_note) = check_dri_access() {
+        notes.push(dri_note.to_owned());
+    }
 
     let mut best: Option<(u64, Detector)> = None;
     let mut consider = |us: u64, det: Detector| {
@@ -270,30 +340,80 @@ fn open_best_linux_detector(
         }
     };
 
-    if hw_vulkan {
-        let ep = ort::ep::WebGPU::default()
-            .with_dawn_backend_type(DawnBackendType::Vulkan)
+    if using_ov {
+        let cache = ov_cache_path();
+        let _ = std::fs::create_dir_all(&cache);
+        let gpu_ep = ort::ep::OpenVINO::default()
+            .with_device_type("GPU")
+            .with_precision("FP16")
+            .with_opencl_throttling(false)
+            .with_cache_dir(&cache)
             .build();
-        if let Ok(sess_builder) = build_base_session(env, cfg.infer_threads)
-            && let Ok(mut sess_builder) = sess_builder.with_execution_providers([ep])
-            && let Ok(session) = sess_builder.commit_from_file(model_path)
+        match build_base_session(env, cpu_threads)
+            .and_then(|b| b.with_execution_providers([gpu_ep]).map_err(|e| format!("{e}")))
+            .and_then(|mut b| b.commit_from_file(model_path).map_err(|e| format!("{e}")))
         {
-            let mut det = make_detector(session, "WebGPU/Vulkan", side, cfg);
-            if let Ok(us) = warmup_and_measure_us(&mut det, &warmup, 2, cfg) {
-                if us < 25_000 {
-                    eprintln!(
-                        "Inference backend: WebGPU/Vulkan ({:.1} ms warmup)",
-                        us as f64 / 1000.0
-                    );
-                    return Ok(det);
+            Ok(session) => {
+                let mut det = make_detector(session, "OpenVINO GPU", String::new(), side, cfg);
+                match warmup_and_measure_us(&mut det, &warmup, 2, cfg) {
+                    Ok(us) => {
+                        notes.push(format!("OV-GPU {:.1}ms", us as f64 / 1000.0));
+                        let summary = notes.join(" | ");
+                        det.probe_note = summary.clone();
+                        if us < 25_000 {
+                            return Ok(det);
+                        }
+                        consider(us, det);
+                    }
+                    Err(e) => notes.push(format!("OV-GPU run:{e}")),
                 }
-                eprintln!(
-                    "WebGPU/Vulkan warmup slow ({:.1} ms); benchmarking CPU backends ({cpu_threads}T)...",
-                    us as f64 / 1000.0
-                );
+            }
+            Err(e) => notes.push(format!("OV-GPU init:{e}")),
+        }
+
+        let ov_cpu_ep = ort::ep::OpenVINO::default()
+            .with_device_type("CPU")
+            .with_num_threads(cpu_threads)
+            .build();
+        if let Ok(b) = build_base_session(env, 1)
+            && let Ok(mut b) = b.with_execution_providers([ov_cpu_ep])
+            && let Ok(session) = b.commit_from_file(model_path)
+        {
+            let mut det = make_detector(session, "OpenVINO CPU", String::new(), side, cfg);
+            if let Ok(us) = warmup_and_measure_us(&mut det, &warmup, 1, cfg) {
+                notes.push(format!("OV-CPU({cpu_threads}T) {:.1}ms", us as f64 / 1000.0));
                 consider(us, det);
             }
         }
+    } else if hw_vulkan {
+        let ep = ort::ep::WebGPU::default()
+            .with_dawn_backend_type(DawnBackendType::Vulkan)
+            .with_validation_mode(ValidationMode::Disabled)
+            .with_storage_buffer_cache_mode(BufferCacheMode::Bucket)
+            .with_default_buffer_cache_mode(BufferCacheMode::Bucket)
+            .build();
+        match build_base_session(env, cfg.infer_threads)
+            .and_then(|b| b.with_execution_providers([ep]).map_err(|e| format!("{e}")))
+            .and_then(|mut b| b.commit_from_file(model_path).map_err(|e| format!("{e}")))
+        {
+            Ok(session) => {
+                let mut det = make_detector(session, "WebGPU/Vulkan", String::new(), side, cfg);
+                match warmup_and_measure_us(&mut det, &warmup, 2, cfg) {
+                    Ok(us) => {
+                        notes.push(format!("WGPU {:.1}ms", us as f64 / 1000.0));
+                        if us < 25_000 {
+                            det.probe_note = notes.join(" | ");
+                            return Ok(det);
+                        }
+                        consider(us, det);
+                    }
+                    Err(e) => notes.push(format!("WGPU run:{e}")),
+                }
+            }
+            Err(e) => notes.push(format!("WGPU init:{e}")),
+        }
+    } else {
+        notes.push("vulkan:none".to_owned());
     }
 
     if let Some(nz) = NonZeroUsize::new(cpu_threads) {
@@ -308,9 +428,9 @@ fn open_best_linux_detector(
             && let Ok(mut b) = b.with_execution_providers([xnn_ep])
             && let Ok(session) = b.commit_from_file(model_path)
         {
-            let mut det = make_detector(session, "XNNPACK", side, cfg);
+            let mut det = make_detector(session, "XNNPACK", String::new(), side, cfg);
             if let Ok(us) = warmup_and_measure_us(&mut det, &warmup, 1, cfg) {
-                eprintln!("Benchmark XNNPACK ({cpu_threads}T): {:.1} ms", us as f64 / 1000.0);
+                notes.push(format!("XNN({cpu_threads}T) {:.1}ms", us as f64 / 1000.0));
                 consider(us, det);
             }
         }
@@ -319,23 +439,21 @@ fn open_best_linux_detector(
     let cpu_sess = build_base_session(env, cpu_threads)?
         .commit_from_file(model_path)
         .map_err(|e| format!("load {}: {e}", model_path.display()))?;
-    let mut cpu_det = make_detector(cpu_sess, "CPU", side, cfg);
+    let mut cpu_det = make_detector(cpu_sess, "CPU", String::new(), side, cfg);
     let cpu_us = warmup_and_measure_us(&mut cpu_det, &warmup, 1, cfg)?;
-    eprintln!("Benchmark CPU ({cpu_threads}T): {:.1} ms", cpu_us as f64 / 1000.0);
+    notes.push(format!("CPU({cpu_threads}T) {:.1}ms", cpu_us as f64 / 1000.0));
     consider(cpu_us, cpu_det);
 
-    let (win_us, win_det) = best.ok_or_else(|| format!("load {}: no usable EP", model_path.display()))?;
-    eprintln!(
-        "Selected inference backend: {} ({:.1} ms)",
-        win_det.backend,
-        win_us as f64 / 1000.0
-    );
+    let (_win_us, mut win_det) =
+        best.ok_or_else(|| format!("load {}: no usable EP", model_path.display()))?;
+    win_det.probe_note = notes.join(" | ");
+    eprintln!("Backend probe: {}", win_det.probe_note);
     Ok(win_det)
 }
 
 impl Detector {
     /// Opens the exported 6-class YOLO26 model using DirectML on Windows or the fastest verified
-    /// EP (`WebGPU/Vulkan`, `XNNPACK`, or multi-threaded `CPU`) on Linux, then warms up shaders/caches.
+    /// EP (`OpenVINO GPU/CPU`, `WebGPU/Vulkan`, `XNNPACK`, or multi-threaded `CPU`) on Linux.
     pub fn open(model_path: &Path, side: usize, cfg: &DetectionConfig) -> Result<Self, String> {
         if !model_path.exists() {
             return Err(format!("ONNX model not found: {}", model_path.display()));
@@ -352,21 +470,21 @@ impl Detector {
             let ep = ort::ep::DirectML::default()
                 .with_performance_preference(PerformancePreference::HighPerformance)
                 .build();
-            let (session, backend) = match build_base_session(env, cfg.infer_threads)?
+            let (session, backend, probe_note) = match build_base_session(env, cfg.infer_threads)?
                 .with_execution_providers([ep])
                 .map_err(|e| format!("DirectML EP: {e}"))?
                 .commit_from_file(model_path)
             {
-                Ok(s) => (s, "DirectML"),
+                Ok(s) => (s, "DirectML", "DirectML HighPerformance".to_owned()),
                 Err(ep_err) => {
                     eprintln!("DirectML EP init failed ({ep_err}); falling back to CPU");
                     let s = build_base_session(env, cfg.infer_threads)?
                         .commit_from_file(model_path)
                         .map_err(|e| format!("load {}: {e}", model_path.display()))?;
-                    (s, "CPU fallback")
+                    (s, "CPU fallback", format!("DML failed -> CPU({}T)", cfg.infer_threads))
                 }
             };
-            let mut det = make_detector(session, backend, side, cfg);
+            let mut det = make_detector(session, backend, probe_note, side, cfg);
             let warmup = vec![0u8; 3 * side * side];
             for _ in 0..2 {
                 let _ = det.detect(&warmup, side);
@@ -378,6 +496,10 @@ impl Detector {
 
     pub fn backend_name(&self) -> &'static str {
         self.backend
+    }
+
+    pub fn probe_note(&self) -> &str {
+        &self.probe_note
     }
 
     pub fn current_threshold(&self) -> f32 {

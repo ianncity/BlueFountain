@@ -16,3 +16,5 @@ PC2/Cargo.lock
 
 !release/
 !release/**
+release/PC2-ubuntu/openvino/
+release/PC2-ubuntu/ov_cache/
