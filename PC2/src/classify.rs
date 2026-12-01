@@ -95,6 +95,7 @@ impl ThresholdGate {
 /// Reusable ONNX Runtime detector with pre-allocated NCHW planar input buffer & LUT.
 pub struct Detector {
     session: Session,
+    backend: &'static str,
     side: usize,
     input: Vec<f32>,
     norm_lut: [f32; 256],
@@ -147,17 +148,18 @@ impl Detector {
         }
         let env = ort_env()?;
         let (ep_name, ep) = build_gpu_ep();
-        let session = match build_base_session(env, cfg.infer_threads)?
+        let (session, backend) = match build_base_session(env, cfg.infer_threads)?
             .with_execution_providers([ep])
             .map_err(|e| format!("{ep_name} EP: {e}"))?
             .commit_from_file(model_path)
         {
-            Ok(s) => s,
+            Ok(s) => (s, ep_name),
             Err(ep_err) => {
                 eprintln!("{ep_name} EP init failed ({ep_err}); falling back to CPU");
-                build_base_session(env, cfg.infer_threads)?
+                let s = build_base_session(env, cfg.infer_threads)?
                     .commit_from_file(model_path)
-                    .map_err(|e| format!("load {}: {e}", model_path.display()))?
+                    .map_err(|e| format!("load {}: {e}", model_path.display()))?;
+                (s, "CPU fallback")
             }
         };
 
@@ -168,6 +170,7 @@ impl Detector {
 
         let mut det = Self {
             session,
+            backend,
             side,
             input: vec![0.0f32; 3 * side * side],
             norm_lut,
@@ -181,6 +184,10 @@ impl Detector {
         }
         det.gate = ThresholdGate::new(cfg.base_conf, cfg.relaxed_conf, cfg.relax_frames);
         Ok(det)
+    }
+
+    pub fn backend_name(&self) -> &'static str {
+        self.backend
     }
 
     pub fn current_threshold(&self) -> f32 {

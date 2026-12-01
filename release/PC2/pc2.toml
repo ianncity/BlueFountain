@@ -49,3 +49,8 @@ max_lead_px = 36.0
 port = "auto"
 # Button holding gate read from MAKCU passthrough ("right", "left", "middle", "side1", "side2"):
 gate_button = "right"
+
+[diagnostics]
+# Live PC2-only terminal telemetry (RAM/CPU/FPS/timing); never runs on PC1:
+enabled = true
+refresh_ms = 500

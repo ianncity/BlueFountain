@@ -7,6 +7,7 @@
 mod classify;
 mod config;
 mod curve;
+mod diag;
 mod grade;
 mod makcu_out;
 mod memory;
@@ -23,6 +24,7 @@ use std::time::{Duration, Instant};
 use classify::Detector;
 use config::Config;
 use curve::{CurveSession, ObservationTarget};
+use diag::{StaticInfo, Telemetry};
 use grade::GradeWorkspace;
 use makcu_out::MakcuBridge;
 use memory::TemporalMemory;
@@ -138,13 +140,17 @@ impl LatestFrameMailbox {
         }
     }
 
-    /// Swaps `buf` cleanly into the mailbox with zero allocations.
-    fn publish_swap(&self, buf: &mut Vec<u8>, meta: ReceivedMeta) {
+    /// Swaps `buf` cleanly into the mailbox with zero allocations; returns `true` if an unread frame was overwritten.
+    fn publish_swap(&self, buf: &mut Vec<u8>, meta: ReceivedMeta) -> bool {
         if let Ok(mut g) = self.state.lock() {
+            let overwrote = g.has_new;
             std::mem::swap(&mut g.frame, buf);
             g.meta = meta;
             g.has_new = true;
             self.ready.notify_one();
+            overwrote
+        } else {
+            false
         }
     }
 
@@ -228,8 +234,21 @@ fn main() {
         }
     };
 
+    let telemetry = Arc::new(Telemetry::new());
+    let static_info = StaticInfo {
+        os_arch: StaticInfo::os_label(),
+        ep_backend: detector.backend_name(),
+        listen_addr: cfg.network.listen_addr.clone(),
+        model_name: cfg.detection.model_path.clone(),
+        side: cfg.network.side,
+        commitment_ms: cfg.curve.commitment_ms,
+        makcu_port: makcu.port_name().to_owned(),
+        gate_button: cfg.makcu.gate_button.clone(),
+    };
+
     println!(
-        "PC2 active | UDP {} | Model {} | ABCurves {}ms | MAKCU {} (gate: {}) | WakeLock ON",
+        "PC2 active | {} | UDP {} | Model {} | ABCurves {}ms | MAKCU {} (gate: {}) | WakeLock ON",
+        detector.backend_name(),
         cfg.network.listen_addr,
         model_path.display(),
         cfg.curve.commitment_ms,
@@ -242,14 +261,26 @@ fn main() {
     let mailbox = Arc::new(LatestFrameMailbox::new(raw_bytes));
     let shared = Arc::new(Mutex::new(None::<SharedSnapshot>));
 
-    // Thread 1: Dedicated UDP receive & LZ4 decode (overlaps cleanly with iGPU inference).
+    let diag_thread = diag::spawn_dashboard(
+        Arc::clone(&telemetry),
+        static_info,
+        &RUNNING,
+        cfg.diagnostics.enabled,
+        cfg.diagnostics.refresh_ms,
+    );
+
+    // Thread 1: Dedicated UDP receive & JPEG decode (overlaps cleanly with iGPU inference).
     let rx_mailbox = Arc::clone(&mailbox);
+    let rx_telemetry = Arc::clone(&telemetry);
     let rx_thread = thread::spawn(move || {
         let mut rx_buf = vec![0u8; raw_bytes];
         while RUNNING.load(Ordering::Relaxed) {
             match receiver.recv_latest(&mut rx_buf) {
-                Ok(Some(meta)) => rx_mailbox.publish_swap(&mut rx_buf, meta),
-                Ok(None) => {}
+                Ok(Some(meta)) => {
+                    let overwrote = rx_mailbox.publish_swap(&mut rx_buf, meta);
+                    rx_telemetry.record_rx(&meta, receiver.drain_counters(), overwrote);
+                }
+                Ok(None) => rx_telemetry.record_net_counters(receiver.drain_counters()),
                 Err(e) => {
                     eprintln!("UDP recv error: {e}");
                     thread::sleep(Duration::from_millis(50));
@@ -261,6 +292,7 @@ fn main() {
     // Thread 2: 1 kHz ABCurves planner + MAKCU serial HID emitter.
     let ctrl_shared = Arc::clone(&shared);
     let ctrl_makcu = Arc::clone(&makcu);
+    let ctrl_telemetry = Arc::clone(&telemetry);
     let ctrl_cfg = cfg.curve.clone();
     let control_thread = thread::spawn(move || {
         keep_thread_awake();
@@ -298,6 +330,7 @@ fn main() {
                     was_gated = false;
                     stale_cleared = false;
                 }
+                ctrl_telemetry.record_control_idle(ctrl_makcu.is_firing(), ctrl_makcu.is_connected());
                 thread::sleep(Duration::from_millis(4));
                 next_tick = Instant::now() + tick;
                 continue;
@@ -349,10 +382,24 @@ fn main() {
             }
 
             match curve.step_1ms() {
-                Ok((dx, dy)) => ctrl_makcu.move_xy(dx, dy),
+                Ok((dx, dy)) => {
+                    ctrl_makcu.move_xy(dx, dy);
+                    ctrl_telemetry.record_control_tick(
+                        ctrl_makcu.is_firing(),
+                        ctrl_makcu.is_connected(),
+                        dx,
+                        dy,
+                    );
+                }
                 Err(e) => {
                     eprintln!("ABCurves step reset ({e})");
                     curve.reset();
+                    ctrl_telemetry.record_control_tick(
+                        ctrl_makcu.is_firing(),
+                        ctrl_makcu.is_connected(),
+                        0,
+                        0,
+                    );
                 }
             }
         }
@@ -368,10 +415,6 @@ fn main() {
         cfg.curve.clone(),
     );
     let epoch = Instant::now();
-    let mut stats_at = Instant::now();
-    let mut stats_frames = 0u64;
-    let mut ema_grade_ms = 0.0f32;
-    let mut ema_infer_ms = 0.0f32;
     let mut gate_was_held = false;
     let mut last_gate_epoch = makcu.gate_epoch();
 
@@ -379,6 +422,7 @@ fn main() {
         let Some(meta) = mailbox.take_swap(&mut rgb, Duration::from_millis(50)) else {
             continue;
         };
+        let frame_t0 = Instant::now();
         // Snapshot HID counts right on frame pickup (before GPU inference latency) for accurate CMC seeding.
         let sent = makcu.take_sent_counts();
 
@@ -392,7 +436,7 @@ fn main() {
 
         let t0 = Instant::now();
         grade::apply(&mut rgb, side, &cfg.conditioning, &mut grade_ws);
-        let g_ms = t0.elapsed().as_secs_f32() * 1000.0;
+        let g_us = t0.elapsed().as_micros().min(u32::MAX as u128) as u32;
 
         let t1 = Instant::now();
         let dets = match detector.detect(&rgb, side) {
@@ -402,17 +446,7 @@ fn main() {
                 continue;
             }
         };
-        let i_ms = t1.elapsed().as_secs_f32() * 1000.0;
-        ema_grade_ms = if ema_grade_ms == 0.0 {
-            g_ms
-        } else {
-            ema_grade_ms * 0.85 + g_ms * 0.15
-        };
-        ema_infer_ms = if ema_infer_ms == 0.0 {
-            i_ms
-        } else {
-            ema_infer_ms * 0.85 + i_ms * 0.15
-        };
+        let i_us = t1.elapsed().as_micros().min(u32::MAX as u128) as u32;
 
         let ts_us = if meta.sender_ts_us > 0 {
             meta.sender_ts_us
@@ -443,33 +477,23 @@ fn main() {
             *guard = Some(snap);
         }
 
-        stats_frames += 1;
-        if stats_at.elapsed() >= Duration::from_secs(5) {
-            let fps = stats_frames as f32 / stats_at.elapsed().as_secs_f32().max(0.01);
-            let cpp: Point = memory.counts_per_px();
-            let tgt_str = match aim {
-                Some(a) => format!("#{}", a.track_id),
-                None => "-".to_owned(),
-            };
-            println!(
-                "Stats | {:.1} fps | grade {:.1}ms | infer {:.1}ms | conf {:.2} | bodies {} | tgt {} | cpp ({:.2}, {:.2}) | gate {} | makcu {}",
-                fps,
-                ema_grade_ms,
-                ema_infer_ms,
-                detector.current_threshold(),
-                dets.bodies.len(),
-                tgt_str,
-                cpp.x,
-                cpp.y,
-                if gated { "ON" } else { "OFF" },
-                if makcu.is_connected() { "OK" } else { "RECONNECTING" }
-            );
-            stats_frames = 0;
-            stats_at = Instant::now();
-        }
+        let loop_us = frame_t0.elapsed().as_micros().min(u32::MAX as u128) as u32;
+        let heads = dets.bodies.iter().filter(|b| b.head.is_some()).count();
+        telemetry.record_vision(
+            g_us,
+            i_us,
+            loop_us,
+            detector.current_threshold(),
+            dets.bodies.len(),
+            heads,
+            aim.map(|a| a.track_id),
+            aim.map_or(Point::default(), |a| a.error_px),
+            memory.counts_per_px(),
+        );
     }
 
     let _ = rx_thread.join();
     let _ = control_thread.join();
+    let _ = diag_thread.join();
     println!("PC2 stopped cleanly.");
 }

@@ -42,6 +42,18 @@ pub struct ReceivedMeta {
     pub full_width: u16,
     pub full_height: u16,
     pub side: u16,
+    pub payload_bytes: u32,
+    pub decode_us: u32,
+    pub fec_recovered: u16,
+}
+
+/// Cumulative diagnostic events captured inside [`UdpFrameReceiver`] for `pc2_controller`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct NetCounters {
+    pub discoveries: u64,
+    pub fec_recovered: u64,
+    pub incomplete_drops: u64,
+    pub decode_errors: u64,
 }
 
 #[derive(Clone, Copy)]
@@ -67,6 +79,7 @@ struct FrameSlot {
     flags: u16,
     total_payload_len: usize,
     received_data_chunks: u16,
+    fec_recovered: u16,
     last_touch: u64,
     first_rx_at: Instant,
     payload: Vec<u8>,
@@ -88,6 +101,7 @@ impl FrameSlot {
             flags: 0,
             total_payload_len: 0,
             received_data_chunks: 0,
+            fec_recovered: 0,
             last_touch: 0,
             first_rx_at: Instant::now(),
             payload: vec![0u8; aligned],
@@ -108,6 +122,7 @@ impl FrameSlot {
         self.flags = hdr.flags & !FLAG_FEC_PARITY;
         self.total_payload_len = hdr.total_payload_len as usize;
         self.received_data_chunks = 0;
+        self.fec_recovered = 0;
         self.last_touch = touch;
         self.first_rx_at = now;
         self.present[..hdr.total_chunks as usize].fill(0);
@@ -164,6 +179,7 @@ impl FrameSlot {
         }
         self.present[miss] = 1;
         self.received_data_chunks += 1;
+        self.fec_recovered = self.fec_recovered.saturating_add(1);
         true
     }
 }
@@ -178,6 +194,7 @@ pub struct UdpFrameReceiver {
     last_completed_at: Option<Instant>,
     restart_low_seq_streak: u32,
     touch_counter: u64,
+    counters: NetCounters,
 }
 
 impl UdpFrameReceiver {
@@ -198,7 +215,13 @@ impl UdpFrameReceiver {
             last_completed_at: None,
             restart_low_seq_streak: 0,
             touch_counter: 0,
+            counters: NetCounters::default(),
         })
+    }
+
+    /// Returns and resets network diagnostic counters (`discoveries`, `fec`, `drops`, `decode_errors`).
+    pub fn drain_counters(&mut self) -> NetCounters {
+        std::mem::take(&mut self.counters)
     }
 
     #[cfg(test)]
@@ -249,6 +272,7 @@ impl UdpFrameReceiver {
     ) -> Option<ReceivedMeta> {
         if len >= DISCOVER_QUERY.len() && &self.pkt_buf[..DISCOVER_QUERY.len()] == DISCOVER_QUERY {
             let _ = self.socket.send_to(DISCOVER_REPLY, peer);
+            self.counters.discoveries = self.counters.discoveries.saturating_add(1);
             return None;
         }
         self.ingest_packet(len, rgb_out)
@@ -318,6 +342,10 @@ impl UdpFrameReceiver {
             let best_evict = (0..self.slots.len())
                 .min_by_key(|&i| (self.slots[i].seq, self.slots[i].last_touch))
                 .unwrap_or(0);
+            let evicted = &self.slots[best_evict];
+            if evicted.seq != 0 && evicted.received_data_chunks < evicted.total_chunks {
+                self.counters.incomplete_drops = self.counters.incomplete_drops.saturating_add(1);
+            }
             self.slots[best_evict].reset(hdr, touch, now);
             best_evict
         };
@@ -369,6 +397,7 @@ impl UdpFrameReceiver {
         }
 
         let encoded = &slot.payload[..slot.total_payload_len];
+        let dec_t0 = Instant::now();
         let ok = if (slot.flags & FLAG_JPEG) != 0 {
             decode_jpeg_into(encoded, slot.side, rgb_out)
         } else if (slot.flags & FLAG_LZ4) != 0 {
@@ -379,10 +408,15 @@ impl UdpFrameReceiver {
         } else {
             false
         };
+        let decode_us = dec_t0.elapsed().as_micros().min(u32::MAX as u128) as u32;
 
         let meta = if ok {
             self.best_completed_seq = slot.seq;
             self.last_completed_at = Some(now);
+            self.counters.fec_recovered = self
+                .counters
+                .fec_recovered
+                .saturating_add(slot.fec_recovered as u64);
             Some(ReceivedMeta {
                 seq: slot.seq,
                 sender_ts_us: slot.timestamp_us,
@@ -390,8 +424,12 @@ impl UdpFrameReceiver {
                 full_width: slot.full_width,
                 full_height: slot.full_height,
                 side: slot.side,
+                payload_bytes: slot.total_payload_len.min(u32::MAX as usize) as u32,
+                decode_us,
+                fec_recovered: slot.fec_recovered,
             })
         } else {
+            self.counters.decode_errors = self.counters.decode_errors.saturating_add(1);
             None
         };
         slot.seq = 0;

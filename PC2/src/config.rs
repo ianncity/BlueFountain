@@ -13,6 +13,7 @@ pub struct Config {
     pub memory: MemoryConfig,
     pub curve: CurveConfig,
     pub makcu: MakcuConfig,
+    pub diagnostics: DiagnosticsConfig,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -71,6 +72,13 @@ pub struct CurveConfig {
 pub struct MakcuConfig {
     pub port: String,
     pub gate_button: String,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(default)]
+pub struct DiagnosticsConfig {
+    pub enabled: bool,
+    pub refresh_ms: u64,
 }
 
 impl Default for NetworkConfig {
@@ -143,6 +151,15 @@ impl Default for MakcuConfig {
     }
 }
 
+impl Default for DiagnosticsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            refresh_ms: 500,
+        }
+    }
+}
+
 impl Default for Config {
     fn default() -> Self {
         Self {
@@ -152,6 +169,7 @@ impl Default for Config {
             memory: MemoryConfig::default(),
             curve: CurveConfig::default(),
             makcu: MakcuConfig::default(),
+            diagnostics: DiagnosticsConfig::default(),
         }
     }
 }
@@ -227,5 +245,6 @@ impl Config {
             _ => 16,
         };
         self.curve.seed_hfov_deg = self.curve.seed_hfov_deg.clamp(30.0, 140.0);
+        self.diagnostics.refresh_ms = self.diagnostics.refresh_ms.clamp(100, 5000);
     }
 }

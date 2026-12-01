@@ -19,10 +19,14 @@ jpeg-encoder = "0.6"
 [target.'cfg(windows)'.dependencies]
 ort = { version = "2.0.0-rc.15", features = ["directml"] }
 windows = { version = "0.62", features = [
+    "Win32_Foundation",
     "Win32_Media",
     "Win32_Networking_WinSock",
     "Win32_System_Console",
     "Win32_System_Power",
+    "Win32_System_ProcessStatus",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
 ] }
 
 [target.'cfg(not(windows))'.dependencies]
