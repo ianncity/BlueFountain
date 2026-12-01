@@ -11,6 +11,8 @@ saturation = 1.22       # Moderate saturation boost (1.0 = neutral)
 
 [detection]
 model_path = "model/detector_640.onnx"
+# Let startup select a smaller bundled input when the full model exceeds the vision budget.
+latency_profiles = true
 base_conf = 0.32
 relaxed_conf = 0.28
 relax_frames = 8

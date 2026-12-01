@@ -25,6 +25,8 @@ pub struct AimOutput {
     pub error_px: Point,
     /// Smoothed world target velocity in capture pixels/sec (validated by unit tests).
     pub vel_px_s: Point,
+    /// Estimated vertical image drift during firing, after subtracting commanded pan.
+    pub firing_drift_px_s: f32,
     /// Active track ID.
     pub track_id: u64,
     /// Active calibrated MAKCU counts per capture pixel `(x, y)`.
@@ -234,6 +236,7 @@ pub struct TemporalMemory {
     cumulative_pan: Point,
     cpp_x: f32,
     cpp_y: f32,
+    firing_drift_px_s: f32,
 }
 
 impl TemporalMemory {
@@ -266,6 +269,7 @@ impl TemporalMemory {
             cumulative_pan: Point::default(),
             cpp_x,
             cpp_y,
+            firing_drift_px_s: 0.0,
         }
     }
 
@@ -280,6 +284,7 @@ impl TemporalMemory {
             tr.was_crosshair_primary = false;
         }
         self.active_id = None;
+        self.firing_drift_px_s = 0.0;
     }
 
     /// Processes a detected frame using capture timestamp `capture_ts_us`, MAKCU deltas,
@@ -360,6 +365,20 @@ impl TemporalMemory {
         };
         let manual_mag = manual_aim.dist(Point::default());
         let calibration_margin = 16.0 + 0.60 * expected_pan.dist(Point::default());
+        self.firing_drift_px_s = if !is_firing || wall_gap || clock_restarted {
+            0.0
+        } else if pan_confident {
+            let measured = ((pan_y - expected_pan.y) / dt_s).clamp(-320.0, 320.0);
+            // Upward camera kick shifts the image down. A reversal cancels the
+            // accumulated estimate immediately so a user's correction can take over.
+            if measured * self.firing_drift_px_s < 0.0 {
+                0.0
+            } else {
+                self.firing_drift_px_s * 0.55 + measured * 0.45
+            }
+        } else {
+            self.firing_drift_px_s * 0.55
+        };
 
         // 2. Freeze adaptive calibration while firing (recoil shake) or during large manual flicks.
         if self.mem_cfg.fixed_counts_per_px.is_none()
@@ -696,6 +715,7 @@ impl TemporalMemory {
                 aim_point.y - centre.y,
             ),
             vel_px_s: tr.vel,
+            firing_drift_px_s: self.firing_drift_px_s,
             track_id: tr.id,
             counts_per_px: self.counts_per_px(),
             full_width,
@@ -1000,14 +1020,17 @@ fn estimate_pyramid_cmc(
     let mut best_cx = 0i32;
     let mut best_cy = 0i32;
     let mut best_sad = u32::MAX;
+    let mut best_cost = u32::MAX;
+    let coarse_cost = |sad, x: i32, y: i32| sad + 110 * ((x - seed_cx).pow(2) + (y - seed_cy).pow(2)) as u32;
     let zero_sad_c = eval_sad_grid(prev_c, curr_c, mask_c, COARSE_SIDE, 0, 0).unwrap_or(u32::MAX);
 
     for dy in (-14..=14).step_by(2) {
         for dx in (-14..=14).step_by(2) {
             if let Some(s) = eval_sad_grid(prev_c, curr_c, mask_c, COARSE_SIDE, dx, dy)
-                && s < best_sad
+                && coarse_cost(s, dx, dy) < best_cost
             {
                 best_sad = s;
+                best_cost = coarse_cost(s, dx, dy);
                 best_cx = dx;
                 best_cy = dy;
             }
@@ -1017,9 +1040,10 @@ fn estimate_pyramid_cmc(
         for dy in (seed_cy - 2)..=(seed_cy + 2) {
             for dx in (seed_cx - 2)..=(seed_cx + 2) {
                 if let Some(s) = eval_sad_grid(prev_c, curr_c, mask_c, COARSE_SIDE, dx, dy)
-                    && s < best_sad
+                    && coarse_cost(s, dx, dy) < best_cost
                 {
                     best_sad = s;
+                    best_cost = coarse_cost(s, dx, dy);
                     best_cx = dx;
                     best_cy = dy;
                 }
@@ -1109,23 +1133,28 @@ fn eval_sad_grid(
     let mut sad = 0u32;
     let mut count = 0u32;
     let gs = gside as i32;
-    for y in (2..gs - 2).step_by(2) {
-        let py = y - dy;
-        if py < 0 || py >= gs {
-            continue;
-        }
-        for x in (2..gs - 2).step_by(2) {
-            let px = x - dx;
-            if px < 0 || px >= gs {
-                continue;
+    // Clip once per tested shift while keeping the same even sample lattice.
+    let x0 = (2.max(dx) + 1) & !1;
+    let y0 = (2.max(dy) + 1) & !1;
+    let x1 = (gs - 2).min(gs + dx);
+    let y1 = (gs - 2).min(gs + dy);
+    if x0 >= x1 || y0 >= y1 {
+        return None;
+    }
+    let width = (x1 - x0) as usize;
+    for y in (y0..y1).step_by(2) {
+        let ci = (y * gs + x0) as usize;
+        let pi = ((y - dy) * gs + x0 - dx) as usize;
+        let curr_samples = &curr[ci..ci + width];
+        let prev_samples = &prev[pi..pi + width];
+        let valid = mask[ci..ci + width].iter().zip(&mask[pi..pi + width]);
+        for ((&current, &previous), (&current_valid, &previous_valid)) in
+            curr_samples.iter().zip(prev_samples).zip(valid).step_by(2)
+        {
+            if current_valid != 0 && previous_valid != 0 {
+                sad += current.abs_diff(previous) as u32;
+                count += 1;
             }
-            let ci = (y * gs + x) as usize;
-            let pi = (py * gs + px) as usize;
-            if mask[ci] == 0 || mask[pi] == 0 {
-                continue;
-            }
-            sad += prev[pi].abs_diff(curr[ci]) as u32;
-            count += 1;
         }
     }
     if count < (gs * gs / 10) as u32 {
@@ -1495,9 +1524,13 @@ mod tests {
     }
 
     fn make_shifted_block_rgb(side: usize, shift_x: i32) -> Vec<u8> {
+        make_shifted_block_rgb_xy(side, shift_x, 0)
+    }
+
+    fn make_shifted_block_rgb_xy(side: usize, shift_x: i32, shift_y: i32) -> Vec<u8> {
         let mut buf = vec![0u8; side * side * 3];
         for y in 0..side {
-            let fy = y as f32;
+            let fy = (y as i32 - shift_y).rem_euclid(side as i32) as f32;
             for x in 0..side {
                 let sx = (x as i32 - shift_x).rem_euclid(side as i32) as f32;
                 let v = (128.0
@@ -1510,6 +1543,31 @@ mod tests {
             }
         }
         buf
+    }
+
+    #[test]
+    fn firing_drift_uses_camera_motion_and_clears_on_release() {
+        let cfg = MemoryConfig { fixed_counts_per_px: Some([2.0; 2]), ..MemoryConfig::default() };
+        let mut memory = TemporalMemory::new(736, cfg, DetectionConfig::default());
+        let mut aim = None;
+        for index in 0..=3 {
+            let shift = index * 8;
+            let rgb = make_shifted_block_rgb_xy(736, 0, shift);
+            let detections = FrameDetections {
+                bodies: vec![body_at(350.0, 342.0 + shift as f32, true)],
+                ..Default::default()
+            };
+            aim = memory.update(
+                &rgb, 736, 1 + index as u64 * 33_000, 2560, 1440, (0, 0),
+                index < 3, &detections,
+            );
+            if index == 2 {
+                let firing = aim.unwrap();
+                assert!(firing.firing_drift_px_s > 70.0, "{firing:?}");
+                assert!(firing.vel_px_s.y.abs() < 90.0, "{firing:?}");
+            }
+        }
+        assert_eq!(aim.unwrap().firing_drift_px_s, 0.0);
     }
 
     #[test]

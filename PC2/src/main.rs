@@ -176,6 +176,7 @@ mod control_frame_tests {
                 counts_per_px: Point::new(1.5, 1.5),
                 full_width: 2560,
                 velocity_px_s: Point::default(),
+                firing_drift_px_s: 0.0,
             }),
         };
         assert!(matches!(frames.update(Some(snapshot), now), ControlUpdate::Keep));
@@ -286,7 +287,7 @@ fn main() {
     ensure_abcurves_dll_env(&cfg, cfg_path.as_deref());
 
     let model_path = cfg.resolve_path(&cfg.detection.model_path, cfg_path.as_deref());
-    let mut detector = match Detector::open(&model_path, cfg.network.side as usize, &cfg.detection) {
+    let mut detector = match Detector::open(&model_path, cfg.network.side as usize, &cfg.detection, &cfg.conditioning) {
         Ok(d) => d,
         Err(e) => fatal_exit(&format!("Detector init failed: {e}")),
     };
@@ -320,7 +321,7 @@ fn main() {
         ep_backend: detector.backend_name(),
         probe_note: detector.probe_note().to_owned(),
         listen_addr: cfg.network.listen_addr.clone(),
-        model_name: cfg.detection.model_path.clone(),
+        model_name: format!("{}px", detector.model_side()),
         side: cfg.network.side,
         commitment_ms: cfg.curve.commitment_ms,
         makcu_port: makcu.port_name().to_owned(),
@@ -331,7 +332,7 @@ fn main() {
         "PC2 active | {} | UDP {} | Model {} | ABCurves {}ms | MAKCU {} [{}] (gate: {}) | WakeLock ON",
         detector.backend_name(),
         cfg.network.listen_addr,
-        model_path.display(),
+        format_args!("{}px", detector.model_side()),
         cfg.curve.commitment_ms,
         makcu.port_name(),
         makcu.summary(),
@@ -403,6 +404,7 @@ fn main() {
         };
 
         let tick = Duration::from_micros(1000);
+        let spin_guard = Duration::from_micros(65);
         let mut next_tick = Instant::now();
         let mut frames = ControlFrames::default();
         let mut was_gated = false;
@@ -425,8 +427,8 @@ fn main() {
             let now = Instant::now();
             if now < next_tick {
                 let rem = next_tick - now;
-                if rem > Duration::from_micros(1600) {
-                    thread::sleep(rem - Duration::from_micros(850));
+                if rem > spin_guard {
+                    thread::sleep(rem - spin_guard);
                 }
                 while Instant::now() < next_tick {
                     std::hint::spin_loop();
@@ -445,8 +447,11 @@ fn main() {
 
             let snapshot = ctrl_shared.lock().ok().and_then(|g| *g);
             match frames.update(snapshot, Instant::now()) {
-                ControlUpdate::Observe(target, sent_at_sample, age) => {
+                ControlUpdate::Observe(mut target, sent_at_sample, age) => {
                     let movement = ctrl_makcu.sent_total().since(sent_at_sample);
+                    if !ctrl_makcu.is_firing() {
+                        target.firing_drift_px_s = 0.0;
+                    }
                     if let Err(e) = curve.observe_frame(target, movement, age.as_micros() as i64) {
                         eprintln!("ABCurves observe reset ({e})");
                         curve.reset();
@@ -563,6 +568,7 @@ fn main() {
                 counts_per_px: a.counts_per_px,
                 full_width: a.full_width,
                 velocity_px_s: a.vel_px_s,
+                firing_drift_px_s: a.firing_drift_px_s,
             }),
         };
         if let Ok(mut guard) = shared.lock() {

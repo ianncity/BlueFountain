@@ -22,6 +22,7 @@ pub struct ObservationTarget {
     pub counts_per_px: Point,
     pub full_width: u16,
     pub velocity_px_s: Point,
+    pub firing_drift_px_s: f32,
 }
 
 /// Stateful per-session trajectory generator backed purely by `abcurves.dll` (`Planner` + `SegmentController`).
@@ -201,6 +202,9 @@ impl<'a> CurveSession<'a> {
             px.x += (velocity.x * horizon_s).clamp(-lead, lead);
             px.y += (velocity.y * horizon_s).clamp(-lead, lead);
         }
+        let firing_drift = (target.firing_drift_px_s * frame_age_us as f32 * 1e-6)
+            .clamp(-12.0, 12.0);
+        px.y += firing_drift;
 
         let mut error = pixels_to_common_counts(px, self.last_full_width, self.cfg.seed_hfov_deg);
         error.x -= f64::from(sent_since_frame.0) / self.device_gain.x;
@@ -211,7 +215,9 @@ impl<'a> CurveSession<'a> {
         } else {
             self.cfg.deadband_enter_px
         };
-        self.on_target = stationary && radius_px <= f64::from(threshold);
+        self.on_target = stationary
+            && firing_drift.abs() < 1.0
+            && radius_px <= f64::from(threshold);
         if self.on_target {
             self.static_bias = Vec2::default();
             return self.submit_unavailable(capture_us);
@@ -219,7 +225,7 @@ impl<'a> CurveSession<'a> {
 
         // Correct small residuals through the learned planner. A bounded bias
         // helps it finish a static movement without chasing frame-by-frame noise.
-        if stationary && radius_px < 16.0 {
+        if stationary && firing_drift.abs() < 1.0 && radius_px < 16.0 {
             let limit = 6.0 / common_to_px;
             self.static_bias.x = (0.88 * self.static_bias.x + 0.24 * error.x).clamp(-limit, limit);
             self.static_bias.y = (0.88 * self.static_bias.y + 0.24 * error.y).clamp(-limit, limit);
@@ -320,6 +326,48 @@ mod tests {
 
     #[test]
     #[ignore = "loads bundled abcurves library"]
+    fn firing_drift_moves_toward_the_predicted_vertical_target() {
+        prepare_test_abcurves_lib();
+        let cfg = CurveConfig::default();
+        let model = CurveSession::load_model(cfg.commitment_ms, None).unwrap();
+        let run = |estimate: f32| {
+            let mut planner = CurveSession::create_planner(&model, 7).unwrap();
+            let mut curve = CurveSession::new(&mut planner, cfg.clone()).unwrap();
+            let mut history = vec![0; 900];
+            let mut y_counts = 0;
+            let mut error_sum = 0.0;
+            for ms in 0..history.len() {
+                history[ms] = y_counts;
+                if ms >= 55 && (ms - 55) % 33 == 0 {
+                    let capture = ms - 55;
+                    curve.observe_frame(
+                        ObservationTarget {
+                            error_px: Point::new(0.0, capture as f32 * 0.16 - history[capture] as f32 / 1.5),
+                            counts_per_px: Point::new(1.5, 1.5),
+                            full_width: 2560,
+                            velocity_px_s: Point::default(),
+                            firing_drift_px_s: estimate,
+                        },
+                        (0, y_counts - history[capture]),
+                        55_000,
+                    ).unwrap();
+                }
+                let (_, dy) = curve.step_1ms().unwrap();
+                y_counts += dy;
+                if ms >= 500 {
+                    error_sum += (ms as f32 * 0.16 - y_counts as f32 / 1.5).abs();
+                }
+            }
+            error_sum / 400.0
+        };
+        let uncorrected = run(0.0);
+        let corrected = run(160.0);
+        eprintln!("mean firing error: {uncorrected:.1}px -> {corrected:.1}px");
+        assert!(corrected < uncorrected);
+    }
+
+    #[test]
+    #[ignore = "loads bundled abcurves library"]
     fn closed_loop_tracking_replay() {
         use crate::classify::{BodyCandidate, FrameDetections};
         use crate::config::{DetectionConfig, MemoryConfig};
@@ -397,6 +445,7 @@ mod tests {
                                 counts_per_px: aim.counts_per_px,
                                 full_width: aim.full_width,
                                 velocity_px_s: aim.vel_px_s,
+                                firing_drift_px_s: aim.firing_drift_px_s,
                             },
                             (x - at_capture.0, y - at_capture.1),
                             delay as i64 * 1000,
@@ -481,6 +530,7 @@ mod tests {
                         counts_per_px: Point::new(1.5, 1.5),
                         full_width: 2560,
                         velocity_px_s: Point::default(),
+                        firing_drift_px_s: 0.0,
                     }),
                 });
             }
@@ -537,6 +587,7 @@ mod tests {
                             counts_per_px: scale,
                             full_width: 2560,
                             velocity_px_s: Point::default(),
+                            firing_drift_px_s: 0.0,
                         },
                         if compensate { (sent.0 - at_frame.0, sent.1 - at_frame.1) } else { (0, 0) },
                         delay as i64 * 1000,
@@ -577,6 +628,7 @@ mod tests {
                     counts_per_px: Point::new(1.5, 1.5),
                     full_width: 2560,
                     velocity_px_s: Point::default(),
+                    firing_drift_px_s: 0.0,
                 }, (0, 0),
             )
             .expect("submit observation");
@@ -626,6 +678,7 @@ mod tests {
                             counts_per_px: Point::new(cpp, cpp),
                             full_width: 2560,
                             velocity_px_s: Point::default(),
+                            firing_drift_px_s: 0.0,
                         }, (0, 0),
                     )
                     .expect("submit moving target");
@@ -683,6 +736,7 @@ mod tests {
                             counts_per_px: Point::new(cpp, cpp),
                             full_width: 2560,
                             velocity_px_s: Point::default(),
+                            firing_drift_px_s: 0.0,
                         }, (0, 0),
                     )
                     .expect("observe");
@@ -724,6 +778,7 @@ mod tests {
                     counts_per_px: Point::new(1.5, 1.5),
                     full_width: 2560,
                     velocity_px_s: Point::default(),
+                    firing_drift_px_s: 0.0,
                 }, (0, 0),
             )
             .unwrap();
@@ -736,6 +791,7 @@ mod tests {
                         counts_per_px: Point::new(1.5, 1.5),
                         full_width: 2560,
                         velocity_px_s: Point::default(),
+                        firing_drift_px_s: 0.0,
                     }, (0, 0),
                 );
             }

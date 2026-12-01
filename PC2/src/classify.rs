@@ -1,12 +1,11 @@
 //! GPU-accelerated ONNX YOLO26 inference (DirectML on Windows; auto-selected OpenVINO GPU/CPU,
 //! WebGPU/Vulkan, XNNPACK, or multi-threaded CPU on Linux) with optional FP16 GPU routing and
-//! bilinear 640x640 downscale, 6-class NMS, hysteresis thresholding, and body grouping.
+//! bilinear downscale, 6-class NMS, hysteresis thresholding, and body grouping.
 
 #[cfg(not(windows))]
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
-#[cfg(not(windows))]
 use std::time::Instant;
 
 use half::f16;
@@ -32,6 +31,7 @@ pub const DEAD: usize = 5;
 pub const TOTAL_CLASSES: usize = 6;
 
 const MAX_DETECTIONS: usize = 300;
+const VISION_BUDGET_US: u64 = 28_000;
 const NMS_IOU_THRESHOLD: f32 = 0.70;
 const ALIBI_SUPPRESS_IOU: f32 = 0.45;
 const ALIBI_CONTAINMENT_CONF: f32 = 0.55;
@@ -192,7 +192,6 @@ pub struct Detector {
     x_lut: Vec<AxisSample>,
     y_lut: Vec<AxisSample>,
     input: InputStorage,
-    fallback_ws: GradeWorkspace,
     parts: Vec<PartDet>,
     gate: ThresholdGate,
 }
@@ -347,8 +346,19 @@ fn build_base_session(env: &Environment, infer_threads: usize) -> Result<Session
         .map_err(|e| format!("inter threads: {e}"))?
         .with_intra_threads(infer_threads)
         .map_err(|e| format!("intra threads: {e}"))?
+        .with_intra_op_spinning(false)
+        .map_err(|e| format!("intra op spinning: {e}"))?
         .with_flush_to_zero()
         .map_err(|e| format!("flush to zero: {e}"))
+}
+
+fn cpu_infer_threads(cfg: &DetectionConfig) -> usize {
+    std::thread::available_parallelism()
+        .map_or(cfg.infer_threads, |n| {
+            let cores = n.get();
+            if cores <= 4 { cores } else { (cores - 1).clamp(4, 6) }
+        })
+        .max(cfg.infer_threads)
 }
 
 fn make_detector(
@@ -397,28 +407,37 @@ fn make_detector(
         x_lut,
         y_lut,
         input,
-        fallback_ws: GradeWorkspace::new(frame_side),
         parts: Vec::with_capacity(128),
         gate: ThresholdGate::new(cfg.base_conf, cfg.relaxed_conf, cfg.relax_frames),
     }
 }
 
-#[cfg(not(windows))]
 fn warmup_and_measure_us(
     det: &mut Detector,
     warmup: &[u8],
     warmups: usize,
     cfg: &DetectionConfig,
+    conditioning: &ConditioningConfig,
 ) -> Result<u64, String> {
     let side = det.frame_side;
+    let mut workspace = GradeWorkspace::new(side);
+    let mut run = || {
+        det.prepare_conditioned(warmup, side, conditioning, &mut workspace)?;
+        det.run_prepared()?;
+        Ok::<(), String>(())
+    };
     for _ in 0..warmups {
-        let _ = det.detect(warmup, side)?;
+        run()?;
     }
-    let t0 = Instant::now();
-    let _ = det.detect(warmup, side)?;
-    let elapsed_us = t0.elapsed().as_micros().max(1) as u64;
+    let mut samples = [0; 7];
+    for elapsed_us in &mut samples {
+        let t0 = Instant::now();
+        run()?;
+        *elapsed_us = t0.elapsed().as_micros().max(1) as u64;
+    }
+    samples.sort_unstable();
     det.gate = ThresholdGate::new(cfg.base_conf, cfg.relaxed_conf, cfg.relax_frames);
-    Ok(elapsed_us)
+    Ok(samples[5])
 }
 
 #[cfg(not(windows))]
@@ -482,15 +501,11 @@ fn open_best_linux_detector(
     model_path: &Path,
     side: usize,
     cfg: &DetectionConfig,
-) -> Result<Detector, String> {
+    conditioning: &ConditioningConfig,
+) -> Result<(u64, Detector), String> {
     let (_, using_ov) = *ort_runtime_info();
     let hw_vulkan = !using_ov && has_hardware_vulkan_icds();
-    let cpu_threads = std::thread::available_parallelism()
-        .map_or(cfg.infer_threads, |n| {
-            let k = n.get();
-            if k <= 4 { k } else { (k - 1).clamp(4, 6) }
-        })
-        .max(cfg.infer_threads);
+    let cpu_threads = cpu_infer_threads(cfg);
     let warmup = vec![0u8; 3 * side * side];
     let mut notes = Vec::new();
     if let Some(dri_note) = check_dri_access() {
@@ -508,22 +523,21 @@ fn open_best_linux_detector(
         let cache = ov_cache_path();
         let _ = std::fs::create_dir_all(&cache);
         let gpu_models = gpu_candidate_models(model_path);
-        'ov_gpu: for (gpu_model, prec_tag) in &gpu_models {
+        for (gpu_model, prec_tag) in &gpu_models {
             let sess_res = build_ov_gpu_session(env, gpu_model, &cache, true)
                 .or_else(|_| build_ov_gpu_session(env, gpu_model, &cache, false));
             match sess_res {
                 Ok(session) => {
                     let mut det = make_detector(session, "OpenVINO GPU", String::new(), side, cfg);
-                    match warmup_and_measure_us(&mut det, &warmup, 2, cfg) {
+                    match warmup_and_measure_us(&mut det, &warmup, 2, cfg, conditioning) {
                         Ok(us) => {
                             notes.push(format!("OV-GPU({prec_tag}) {:.1}ms", us as f64 / 1000.0));
                             let summary = notes.join(" | ");
                             det.probe_note = summary.clone();
-                            if us < 30_000 {
-                                return Ok(det);
+                            if us <= VISION_BUDGET_US {
+                                return Ok((us, det));
                             }
                             consider(us, det);
-                            break 'ov_gpu;
                         }
                         Err(e) => notes.push(format!("OV-GPU({prec_tag}) run:{}", short_probe_err(&e))),
                     }
@@ -539,18 +553,19 @@ fn open_best_linux_detector(
             .build()
             .error_on_failure();
         if let Ok(b) = build_base_session(env, 1)
+            .and_then(|b| b.with_optimization_level(GraphOptimizationLevel::Disable).map_err(|e| format!("{e}")))
             && let Ok(mut b) = b.with_execution_providers([ov_cpu_ep])
             && let Ok(session) = b.commit_from_file(model_path)
         {
             let mut det = make_detector(session, "OpenVINO CPU", String::new(), side, cfg);
-            if let Ok(us) = warmup_and_measure_us(&mut det, &warmup, 1, cfg) {
+            if let Ok(us) = warmup_and_measure_us(&mut det, &warmup, 2, cfg, conditioning) {
                 notes.push(format!("OV-CPU({cpu_threads}T) {:.1}ms", us as f64 / 1000.0));
                 consider(us, det);
             }
         }
     } else if hw_vulkan {
         let gpu_models = gpu_candidate_models(model_path);
-        'wgpu: for (gpu_model, prec_tag) in &gpu_models {
+        for (gpu_model, prec_tag) in &gpu_models {
             let ep = ort::ep::WebGPU::default()
                 .with_dawn_backend_type(DawnBackendType::Vulkan)
                 .with_validation_mode(ValidationMode::Disabled)
@@ -565,15 +580,14 @@ fn open_best_linux_detector(
                 Ok(session) => {
                     let mut det =
                         make_detector(session, "WebGPU/Vulkan", String::new(), side, cfg);
-                    match warmup_and_measure_us(&mut det, &warmup, 2, cfg) {
+                    match warmup_and_measure_us(&mut det, &warmup, 2, cfg, conditioning) {
                         Ok(us) => {
                             notes.push(format!("WGPU({prec_tag}) {:.1}ms", us as f64 / 1000.0));
-                            if us < 30_000 {
+                            if us <= VISION_BUDGET_US {
                                 det.probe_note = notes.join(" | ");
-                                return Ok(det);
+                                return Ok((us, det));
                             }
                             consider(us, det);
-                            break 'wgpu;
                         }
                         Err(e) => notes.push(format!("WGPU({prec_tag}) run:{}", short_probe_err(&e))),
                     }
@@ -599,7 +613,7 @@ fn open_best_linux_detector(
             && let Ok(session) = b.commit_from_file(model_path)
         {
             let mut det = make_detector(session, "XNNPACK", String::new(), side, cfg);
-            if let Ok(us) = warmup_and_measure_us(&mut det, &warmup, 1, cfg) {
+            if let Ok(us) = warmup_and_measure_us(&mut det, &warmup, 2, cfg, conditioning) {
                 notes.push(format!("XNN({cpu_threads}T) {:.1}ms", us as f64 / 1000.0));
                 consider(us, det);
             }
@@ -610,7 +624,7 @@ fn open_best_linux_detector(
         .commit_from_file(model_path)
         .map_err(|e| format!("load {}: {e}", model_path.display()))?;
     let mut cpu_det = make_detector(cpu_sess, "CPU", String::new(), side, cfg);
-    let cpu_us = warmup_and_measure_us(&mut cpu_det, &warmup, 1, cfg)?;
+    let cpu_us = warmup_and_measure_us(&mut cpu_det, &warmup, 2, cfg, conditioning)?;
     notes.push(format!("CPU({cpu_threads}T) {:.1}ms", cpu_us as f64 / 1000.0));
     consider(cpu_us, cpu_det);
 
@@ -621,27 +635,67 @@ fn open_best_linux_detector(
     }
     win_det.probe_note = notes.join(" | ");
     eprintln!("Backend probe: {}", win_det.probe_note);
-    Ok(win_det)
+    Ok((win_us, win_det))
 }
 
 impl Detector {
-    /// Opens the exported 6-class YOLO26 model using DirectML on Windows or the fastest verified
-    /// EP (`OpenVINO GPU/CPU`, `WebGPU/Vulkan`, `XNNPACK`, or multi-threaded `CPU`) on Linux.
-    pub fn open(model_path: &Path, side: usize, cfg: &DetectionConfig) -> Result<Self, String> {
-        if !model_path.exists() {
+    /// Uses the highest detail that meets the vision budget on the current host.
+    /// A different model path or an explicit profile pin bypasses the resolution search.
+    pub fn open(
+        model_path: &Path,
+        side: usize,
+        cfg: &DetectionConfig,
+        conditioning: &ConditioningConfig,
+    ) -> Result<Self, String> {
+        if !model_path.is_file() {
             return Err(format!("ONNX model not found: {}", model_path.display()));
         }
         let env = ort_env()?;
+        let mut best = Self::open_profile(env, model_path, side, cfg, conditioning)?;
+        let mut profile_timings = vec![format!("{}px {:.1}ms", best.1.model_side, best.0 as f64 / 1000.0)];
+        if cfg.latency_profiles && model_path.file_name().is_some_and(|name| name == "detector_640.onnx") {
+            for candidate in ["detector_512.onnx", "detector_448.onnx"] {
+                if best.0 <= VISION_BUDGET_US {
+                    break;
+                }
+                let path = model_path.with_file_name(candidate);
+                if !path.is_file() {
+                    return Err(format!("Latency profile missing: {}", path.display()));
+                }
+                let result = Self::open_profile(env, &path, side, cfg, conditioning)?;
+                profile_timings.push(format!("{}px {:.1}ms", result.1.model_side, result.0 as f64 / 1000.0));
+                if result.0 < best.0 {
+                    best = result;
+                }
+            }
+        }
+        let (us, mut detector) = best;
+        let budget_note = if us > VISION_BUDGET_US { " | over 28ms vision budget" } else { "" };
+        detector.probe_note = format!(
+            "{} | selected {}px {:.1}ms | tested {}{}",
+            detector.probe_note, detector.model_side, us as f64 / 1000.0,
+            profile_timings.join(", "), budget_note
+        );
+        Ok(detector)
+    }
+
+    fn open_profile(
+        env: &Environment,
+        model_path: &Path,
+        side: usize,
+        cfg: &DetectionConfig,
+        conditioning: &ConditioningConfig,
+    ) -> Result<(u64, Self), String> {
 
         #[cfg(not(windows))]
         {
-            open_best_linux_detector(env, model_path, side, cfg)
+            open_best_linux_detector(env, model_path, side, cfg, conditioning)
         }
 
         #[cfg(windows)]
         {
             let warmup = vec![0u8; 3 * side * side];
-            let mut chosen = None;
+            let mut chosen: Option<(u64, Detector)> = None;
             let mut last_err = String::new();
             for (gpu_model, prec_tag) in gpu_candidate_models(model_path) {
                 let ep = ort::ep::DirectML::default()
@@ -655,12 +709,12 @@ impl Detector {
                     Ok(s) => {
                         let note = format!("DirectML HighPerformance ({prec_tag})");
                         let mut det = make_detector(s, "DirectML", note, side, cfg);
-                        match det.detect(&warmup, side).and_then(|_| det.detect(&warmup, side)) {
-                            Ok(_) => {
-                                det.gate =
-                                    ThresholdGate::new(cfg.base_conf, cfg.relaxed_conf, cfg.relax_frames);
-                                chosen = Some(det);
-                                break;
+                        match warmup_and_measure_us(&mut det, &warmup, 2, cfg, conditioning) {
+                            Ok(us) if us <= VISION_BUDGET_US => return Ok((us, det)),
+                            Ok(us) => {
+                                if chosen.as_ref().is_none_or(|(best_us, _)| us < *best_us) {
+                                    chosen = Some((us, det));
+                                }
                             }
                             Err(e) => last_err = e,
                         }
@@ -668,26 +722,29 @@ impl Detector {
                     Err(e) => last_err = e,
                 }
             }
-            if let Some(det) = chosen {
-                return Ok(det);
+            let cpu = (|| {
+                let threads = cpu_infer_threads(cfg);
+                let mut builder = build_base_session(env, threads)?;
+                let session = builder.commit_from_file(model_path)
+                    .map_err(|e| format!("load {}: {e}", model_path.display()))?;
+                let mut det = make_detector(session, "CPU", format!("CPU({threads}T)"), side, cfg);
+                let elapsed = warmup_and_measure_us(&mut det, &warmup, 2, cfg, conditioning)?;
+                Ok::<_, String>((elapsed, det))
+            })();
+            match (chosen, cpu) {
+                (Some(gpu), Ok(cpu)) if cpu.0 < gpu.0 => Ok(cpu),
+                (Some(gpu), _) => Ok(gpu),
+                (None, Ok(cpu)) => {
+                    eprintln!("DirectML EP init/run failed ({last_err})");
+                    Ok(cpu)
+                }
+                (None, Err(cpu_err)) => Err(format!("DirectML: {last_err}; CPU: {cpu_err}")),
             }
-            eprintln!("DirectML EP init/run failed ({last_err}); falling back to CPU");
-            let s = build_base_session(env, cfg.infer_threads)?
-                .commit_from_file(model_path)
-                .map_err(|e| format!("load {}: {e}", model_path.display()))?;
-            let mut det = make_detector(
-                s,
-                "CPU fallback",
-                format!("DML failed -> CPU({}T)", cfg.infer_threads),
-                side,
-                cfg,
-            );
-            for _ in 0..2 {
-                let _ = det.detect(&warmup, side);
-            }
-            det.gate = ThresholdGate::new(cfg.base_conf, cfg.relaxed_conf, cfg.relax_frames);
-            Ok(det)
         }
+    }
+
+    pub fn model_side(&self) -> usize {
+        self.model_side
     }
 
     pub fn backend_name(&self) -> &'static str {
@@ -898,20 +955,7 @@ impl Detector {
         Ok(detections)
     }
 
-    /// Preprocesses `side x side` RGB (without grading), runs inference, and returns detections
-    /// scaled into `side x side` frame coordinates.
-    pub fn detect(&mut self, rgb: &[u8], side: usize) -> Result<FrameDetections, String> {
-        let identity = ConditioningConfig {
-            sharpen: 0.0,
-            contrast: 1.0,
-            saturation: 1.0,
-        };
-        let mut ws = std::mem::replace(&mut self.fallback_ws, GradeWorkspace::new(0));
-        let prep_res = self.prepare_conditioned(rgb, side, &identity, &mut ws);
-        self.fallback_ws = ws;
-        prep_res?;
-        self.run_prepared()
-    }
+
 }
 
 /// Applies class-wise NMS, suppresses `alibi` decoys, groups body parts, and splits events.
@@ -1291,7 +1335,7 @@ mod tests {
         let model = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("model")
             .join("detector_640.onnx");
-        let mut det = Detector::open(&model, 736, &DetectionConfig::default())
+        let mut det = Detector::open(&model, 736, &DetectionConfig { latency_profiles: false, ..DetectionConfig::default() }, &ConditioningConfig::default())
             .expect("open ONNX 640 detector");
         assert_eq!(det.model_side, 640);
         assert_eq!(det.frame_side, 736);
@@ -1323,5 +1367,27 @@ mod tests {
             infer_total / 10.0
         );
         assert!(last_empty);
+    }
+
+    #[test]
+    #[ignore = "loads the bundled low-latency detector profiles"]
+    fn latency_profiles_run_full_crop_inference() {
+        let model_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("model");
+        let blank = vec![0; 736 * 736 * 3];
+        let cfg = DetectionConfig::default();
+        let conditioning = ConditioningConfig::default();
+        let mut workspace = GradeWorkspace::new(736);
+        for size in [512, 448] {
+            let path = model_dir.join(format!("detector_{size}.onnx"));
+            assert!(fp16_model_candidate(&path).is_some());
+            assert!(f16_io_model_candidate(&path).is_some());
+            let mut detector = Detector::open(&path, 736, &cfg, &conditioning).unwrap();
+            assert_eq!(detector.model_side(), size);
+            detector
+                .prepare_conditioned(&blank, 736, &conditioning, &mut workspace)
+                .unwrap();
+            assert!(detector.run_prepared().unwrap().bodies.is_empty());
+            eprintln!("{}", detector.probe_note());
+        }
     }
 }

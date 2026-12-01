@@ -12,6 +12,7 @@ Dual-PC real-time vision, per-tracklet temporal memory, ABCurves motion planning
   - Prevents OS sleep on Windows (`SetThreadExecutionState`) and sets 1 ns timer slack on Linux (`PR_SET_TIMERSLACK`).
   - Includes a built-in PC2-only live terminal diagnostics view (`[diagnostics]` in `pc2.toml`) showing host & process CPU/RAM usage, RX FPS/Mbps/FEC drops, YOLO26 model FPS/inference latency, active target tracking, and MAKCU 1 kHz status (zero diagnostics or probing on PC1).
   - Reassembles `"BF02"` UDP frames (`zune-jpeg` SIMD `4:4:4` decode + legacy LZ4 support) with XOR FEC recovery, applies PC2-side image conditioning (`CAS 0.25`, `contrast 1.15`, `saturation 1.22`), and runs 6-class YOLO26 (`head`, `torso`, `legs`, `alibi`, `kill`, `dead`) via DirectML on Windows or WebGPU/Vulkan (`libonnxruntime.so`, with automatic CPU fallback) on Linux.
+  - PC2 tests 640, 512, and 448 model inputs at startup when needed, prioritizing the highest detail that meets the 28 ms vision budget. The profiles cover the same capture crop. Diagnostics show the selected size, backend, and timing. Set `latency_profiles = false` to pin the configured model.
   - **10-frame per-tracklet memory (`PC2/src/memory.rs`):** 2-level sub-pixel masked CMC, `OneEuroFilter` smoothing, manual target switching, crosshair-gated 1–4 frame `kill` pulse & vanished-corpse isolation, closest-visible-part (`legs`/`torso`) -> `154–196 ms` head migration, firing calibration freeze, and online X/Y `counts_per_pixel` adaptation.
   - **Motion & Hardware (`PC2/src/curve.rs`, `PC2/src/makcu_out.rs`):** Pure `ABCurves` (`dexmEl/ABCurves-Lib` Continuous Planner, `8 ms` commitment — `abcurves.dll` embedded model on Windows, `libabcurves.so.1` + `abcurves_models/` on Linux) with one native sample per 1 ms report. PC2 timestamps observations, compensates for recorded camera movement during frame processing, and uses a stationary deadband to suppress detector jitter. The **MAKCU** output is gated by Right Mouse Button hold.
 
@@ -43,7 +44,7 @@ Set your mouse's polling rate to **`1000 Hz`** (saved to onboard memory), plug t
    ```
 3. **Ensure Vulkan / OpenCL GPU runtime:**
    - Ubuntu Desktop includes `mesa-vulkan-drivers` (`libvulkan1`) out of the box.
-   - **Intel UHD / Iris / Arc iGPUs (including UHD 600 Celerons):** Run `./setup_intel_gpu.sh` inside `release/PC2-ubuntu/` once to install `intel-opencl-icd`, add `$USER` to `render`/`video` groups, and enable OpenVINO `GPU_FP16` hardware acceleration (`./openvino/`). *(Log out/in once if newly added to `render`/`video`.)*
+   - **Intel UHD / Iris / Arc GPUs (including UHD 600):** Run `./setup_intel_gpu.sh` inside `release/PC2-ubuntu/`. The script selects the matching OpenCL driver, verifies the GPU is visible, and installs the OpenVINO runtime. Log out and back in after a group change.
 4. **Run `release/PC2-ubuntu/`:**
    Copy `release/PC2-ubuntu/` (`pc2_controller`, `libonnxruntime.so`, `libabcurves.so.1`, `setup_intel_gpu.sh`, `abcurves_models/`, `pc2.toml`, `model/detector.onnx`) to the Ubuntu laptop, set mouse polling to **`1000 Hz`** (onboard memory) plugged through **MAKCU**, and start it:
    ```bash
