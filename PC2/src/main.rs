@@ -112,8 +112,8 @@ impl Drop for LaptopRuntimeGuard {
 #[derive(Clone, Copy, Debug)]
 struct SharedSnapshot {
     frame_seq: u64,
-    received_at: Instant,
-    sent_at_receive: SentCounts,
+    sampled_at: Instant,
+    sent_at_sample: SentCounts,
     target: Option<ObservationTarget>,
 }
 
@@ -126,7 +126,7 @@ struct ControlFrames {
 
 enum ControlUpdate {
     Keep,
-    Observe(ObservationTarget, SentCounts),
+    Observe(ObservationTarget, SentCounts, Duration),
     Clear,
 }
 
@@ -136,11 +136,12 @@ impl ControlFrames {
             && self.last_seq != Some(snap.frame_seq)
         {
             self.last_seq = Some(snap.frame_seq);
-            if now.saturating_duration_since(snap.received_at) <= Duration::from_millis(240) {
+            let age = now.saturating_duration_since(snap.sampled_at);
+            if age <= Duration::from_millis(240) {
                 if let Some(target) = snap.target {
                     self.last_target_at = Some(now);
                     self.missed_frames = 0;
-                    return ControlUpdate::Observe(target, snap.sent_at_receive);
+                    return ControlUpdate::Observe(target, snap.sent_at_sample, age);
                 }
                 self.missed_frames = self.missed_frames.saturating_add(1);
             }
@@ -168,18 +169,19 @@ mod control_frame_tests {
         let now = Instant::now();
         let snapshot = SharedSnapshot {
             frame_seq: 1,
-            received_at: now - Duration::from_millis(241),
-            sent_at_receive: SentCounts::default(),
+            sampled_at: now - Duration::from_millis(241),
+            sent_at_sample: SentCounts::default(),
             target: Some(ObservationTarget {
                 error_px: Point::new(100.0, 0.0),
                 counts_per_px: Point::new(1.5, 1.5),
                 full_width: 2560,
+                velocity_px_s: Point::default(),
             }),
         };
         assert!(matches!(frames.update(Some(snapshot), now), ControlUpdate::Keep));
         let new_snapshot = SharedSnapshot {
             frame_seq: 2,
-            received_at: now - Duration::from_millis(200),
+            sampled_at: now - Duration::from_millis(200),
             ..snapshot
         };
         assert!(matches!(frames.update(Some(new_snapshot), now), ControlUpdate::Observe(..)));
@@ -431,9 +433,7 @@ fn main() {
                 }
             }
             next_tick += tick;
-            if Instant::now() > next_tick + Duration::from_millis(5) {
-                next_tick = Instant::now() + tick;
-            }
+            next_tick = next_tick.max(Instant::now() + tick);
 
             let gate_epoch = ctrl_makcu.gate_epoch();
             if !was_gated || gate_epoch != active_gate_epoch {
@@ -445,14 +445,19 @@ fn main() {
 
             let snapshot = ctrl_shared.lock().ok().and_then(|g| *g);
             match frames.update(snapshot, Instant::now()) {
-                ControlUpdate::Observe(target, sent_at_receive) => {
-                    let movement = ctrl_makcu.sent_total().since(sent_at_receive);
-                    if let Err(e) = curve.observe(target, movement) {
+                ControlUpdate::Observe(target, sent_at_sample, age) => {
+                    let movement = ctrl_makcu.sent_total().since(sent_at_sample);
+                    if let Err(e) = curve.observe_frame(target, movement, age.as_micros() as i64) {
                         eprintln!("ABCurves observe reset ({e})");
                         curve.reset();
                     }
                 }
-                ControlUpdate::Clear => curve.reset(),
+                ControlUpdate::Clear => {
+                    if let Err(e) = curve.unavailable() {
+                        eprintln!("ABCurves target loss reset ({e})");
+                        curve.reset();
+                    }
+                }
                 ControlUpdate::Keep => {}
             }
 
@@ -487,7 +492,6 @@ fn main() {
         cfg.network.side,
         cfg.memory.clone(),
         cfg.detection.clone(),
-        cfg.curve.clone(),
     );
     let epoch = Instant::now();
     let mut gate_was_held = false;
@@ -500,8 +504,8 @@ fn main() {
             continue;
         };
         let frame_t0 = Instant::now();
-        let received_at = meta.receipt_at.expect("received frame must carry its first packet time");
-        let sent_at_receive = makcu.sent_at(received_at);
+        let sampled_at = meta.estimated_sample_time();
+        let sent_at_sample = makcu.sent_at(sampled_at);
 
         let gated = makcu.is_gate_held();
         let cur_epoch = makcu.gate_epoch();
@@ -536,8 +540,8 @@ fn main() {
             epoch.elapsed().as_micros() as u64
         };
         let sent = last_frame_counts
-            .replace(sent_at_receive)
-            .map_or((0, 0), |previous| sent_at_receive.since(previous));
+            .replace(sent_at_sample)
+            .map_or((0, 0), |previous| sent_at_sample.since(previous));
         let aim = memory.update(
             &rgb,
             side,
@@ -552,12 +556,13 @@ fn main() {
         frame_seq += 1;
         let snap = SharedSnapshot {
             frame_seq,
-            received_at,
-            sent_at_receive,
+            sampled_at,
+            sent_at_sample,
             target: aim.map(|a| ObservationTarget {
                 error_px: a.error_px,
                 counts_per_px: a.counts_per_px,
                 full_width: a.full_width,
+                velocity_px_s: a.vel_px_s,
             }),
         };
         if let Ok(mut guard) = shared.lock() {
@@ -565,11 +570,13 @@ fn main() {
         }
 
         let loop_us = frame_t0.elapsed().as_micros().min(u32::MAX as u128) as u32;
+        let frame_age_us = sampled_at.elapsed().as_micros().min(u32::MAX as u128) as u32;
         let heads = dets.bodies.iter().filter(|b| b.head.is_some()).count();
         telemetry.record_vision(
             g_us,
             i_us,
             loop_us,
+            frame_age_us,
             detector.current_threshold(),
             dets.bodies.len(),
             heads,

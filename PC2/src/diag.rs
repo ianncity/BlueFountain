@@ -61,6 +61,8 @@ pub struct Telemetry {
     last_grade_us: AtomicU32,
     last_infer_us: AtomicU32,
     last_loop_us: AtomicU32,
+    last_frame_age_us: AtomicU32,
+    peak_frame_age_us: AtomicU32,
     peak_infer_us: AtomicU32,
     bodies: AtomicU32,
     heads: AtomicU32,
@@ -100,6 +102,8 @@ impl Telemetry {
             last_grade_us: AtomicU32::new(0),
             last_infer_us: AtomicU32::new(0),
             last_loop_us: AtomicU32::new(0),
+            last_frame_age_us: AtomicU32::new(0),
+            peak_frame_age_us: AtomicU32::new(0),
             peak_infer_us: AtomicU32::new(0),
             bodies: AtomicU32::new(0),
             heads: AtomicU32::new(0),
@@ -160,6 +164,7 @@ impl Telemetry {
         grade_us: u32,
         infer_us: u32,
         loop_us: u32,
+        frame_age_us: u32,
         conf: f32,
         bodies: usize,
         heads: usize,
@@ -174,6 +179,8 @@ impl Telemetry {
         self.last_grade_us.store(grade_us, Ordering::Relaxed);
         self.last_infer_us.store(infer_us, Ordering::Relaxed);
         self.last_loop_us.store(loop_us, Ordering::Relaxed);
+        self.last_frame_age_us.store(frame_age_us, Ordering::Relaxed);
+        self.peak_frame_age_us.fetch_max(frame_age_us, Ordering::Relaxed);
         self.peak_infer_us.fetch_max(infer_us, Ordering::Relaxed);
         self.bodies.store(bodies as u32, Ordering::Relaxed);
         self.heads.store(heads as u32, Ordering::Relaxed);
@@ -515,6 +522,8 @@ pub struct WindowMetrics {
     pub peak_infer_ms: f64,
     pub grade_ms: f64,
     pub loop_ms: f64,
+    pub frame_age_ms: f64,
+    pub peak_frame_age_ms: f64,
     pub conf: f32,
     pub bodies: u32,
     pub heads: u32,
@@ -606,6 +615,8 @@ impl TelemetryWindow {
             peak_infer_ms: peak_infer_us as f64 / 1000.0,
             grade_ms: t.last_grade_us.load(Ordering::Relaxed) as f64 / 1000.0,
             loop_ms: t.last_loop_us.load(Ordering::Relaxed) as f64 / 1000.0,
+            frame_age_ms: t.last_frame_age_us.load(Ordering::Relaxed) as f64 / 1000.0,
+            peak_frame_age_ms: t.peak_frame_age_us.swap(0, Ordering::Relaxed) as f64 / 1000.0,
             conf: t.conf_x100.load(Ordering::Relaxed) as f32 / 100.0,
             bodies: t.bodies.load(Ordering::Relaxed),
             heads: t.heads.load(Ordering::Relaxed),
@@ -661,6 +672,7 @@ pub fn render_panel(info: &StaticInfo, host: &HostSample, m: &WindowMetrics) -> 
          System : CPU {hcpu:5.1}% (PC2 {pcpu:5.1}%, {cores}T) | RAM {used:.2}/{tot:.2} GiB ({rpct:4.1}%) | RSS {rss:.1} MiB\n\
          Stream : {rx_state} {rfps:5.1} fps | {mbps:5.2} Mbps | Dec {dec:4.1}ms | {res_str} | FEC {fec} Drop {nd}/{qd} | BFD1 {disc}\n\
          Model  : {mfps:5.1} fps | Infer {ims:5.1}ms (pk {pms:5.1}) | Grade {gms:4.1}ms | Loop {lms:5.1}ms | Conf {conf:.2}\n\
+         Frame  : Est. capture to result {age:5.1}ms (pk {peak_age:5.1})\n\
          Track  : {tgt_str} | Bodies {bodies} Heads {heads} | CPP ({cx:.2},{cy:.2}) | Hit {hit:3.0}%\n\
          MAKCU  : {makcu_state} ({port}) | Gate {gate_state} ({btn}) | Fire {fire_state} | Ctrl {chz:4.0} Hz d({dx:+},{dy:+})\n\
          Probe  : {probe}\n\
@@ -688,6 +700,8 @@ pub fn render_panel(info: &StaticInfo, host: &HostSample, m: &WindowMetrics) -> 
         pms = m.peak_infer_ms,
         gms = m.grade_ms,
         lms = m.loop_ms,
+        age = m.frame_age_ms,
+        peak_age = m.peak_frame_age_ms,
         conf = m.conf,
         bodies = m.bodies,
         heads = m.heads,
@@ -712,7 +726,7 @@ pub fn render_oneline(info: &StaticInfo, host: &HostSample, m: &WindowMetrics) -
         "-".to_owned()
     };
     format!(
-        "Stats | CPU {:.1}% (PC2 {:.1}%) | RAM {:.2}/{:.2} GiB (RSS {:.1} MiB) | RX {:.1} fps {:.2} Mbps | Model {:.1} fps ({:.1}ms {}) | bodies {} tgt {} | cpp ({:.2},{:.2}) | gate {} | makcu {}",
+        "Stats | CPU {:.1}% (PC2 {:.1}%) | RAM {:.2}/{:.2} GiB (RSS {:.1} MiB) | RX {:.1} fps {:.2} Mbps | Model {:.1} fps ({:.1}ms {}) | frame age {:.1}ms (pk {:.1}) | bodies {} tgt {} | cpp ({:.2},{:.2}) | gate {} | makcu {}",
         host.host_cpu_pct,
         host.proc_cpu_pct,
         host.host_ram_used_mib / 1024.0,
@@ -723,6 +737,8 @@ pub fn render_oneline(info: &StaticInfo, host: &HostSample, m: &WindowMetrics) -
         m.model_fps,
         m.infer_ms,
         info.ep_backend,
+        m.frame_age_ms,
+        m.peak_frame_age_ms,
         m.bodies,
         tgt_str,
         m.cpp_x,
@@ -844,7 +860,10 @@ mod tests {
                 ..ReceivedMeta::default()
             };
             t.record_rx(&meta, NetCounters::default(), false);
-            t.record_vision(3100, 7200, 10_500, 0.32, 2, 1, Some(seq), Point::new(-4.5, 2.0), Point::new(1.5, 1.5));
+            t.record_vision(
+                3100, 7200, 10_500, 52_000 - seq as u32 * 1000, 0.32, 2, 1,
+                Some(seq), Point::new(-4.5, 2.0), Point::new(1.5, 1.5),
+            );
         }
 
         let after = w.last_at + Duration::from_secs(1);
@@ -854,6 +873,8 @@ mod tests {
         assert!((m.rx_mbps - 18.0).abs() < 0.01);
         assert!((m.infer_ms - 7.2).abs() < 0.01);
         assert!((m.peak_infer_ms - 7.2).abs() < 0.01);
+        assert_eq!(m.frame_age_ms, 22.0);
+        assert_eq!(m.peak_frame_age_ms, 51.0);
         assert!((m.hit_pct - 100.0).abs() < 0.01);
 
         let info = StaticInfo {

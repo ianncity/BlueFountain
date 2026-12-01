@@ -28,9 +28,12 @@ pub const FEC_GROUP_SIZE: usize = 16;
 pub const FLAG_LZ4: u16 = 1 << 0;
 pub const FLAG_FEC_PARITY: u16 = 1 << 1;
 pub const FLAG_JPEG: u16 = 1 << 2;
+const FRAME_AGE_SHIFT: u32 = 3;
+const FRAME_AGE_UNIT_US: u64 = 32;
 
 const SLOTS: usize = 4;
 const MAX_CHUNKS: usize = 4096;
+const MAX_DRAIN_PACKETS: usize = 2048;
 const MAX_FEC_BLOCKS: usize = MAX_CHUNKS / FEC_GROUP_SIZE + 1;
 
 /// Metadata extracted from a completed network frame.
@@ -39,12 +42,21 @@ pub struct ReceivedMeta {
     pub seq: u64,
     pub sender_ts_us: u64,
     pub receipt_at: Option<Instant>,
+    pub sender_age_us: u32,
     pub full_width: u16,
     pub full_height: u16,
     pub side: u16,
     pub payload_bytes: u32,
     pub decode_us: u32,
     pub fec_recovered: u16,
+}
+
+impl ReceivedMeta {
+    pub fn estimated_sample_time(&self) -> Instant {
+        self.receipt_at
+            .expect("completed frame must carry a receive time")
+            - Duration::from_micros(u64::from(self.sender_age_us))
+    }
 }
 
 /// Cumulative diagnostic events captured inside [`UdpFrameReceiver`] for `pc2_controller`.
@@ -243,44 +255,42 @@ impl UdpFrameReceiver {
             Err(e) => return Err(e),
         };
 
-        let mut latest = self.handle_datagram(n, peer, rgb_out);
+        self.handle_datagram(n, peer);
 
         self.socket.set_nonblocking(true)?;
-        let drain_res = loop {
+        let mut drain_res = Ok(());
+        for _ in 0..MAX_DRAIN_PACKETS {
             match self.socket.recv_from(&mut self.pkt_buf) {
-                Ok((m, p)) => {
-                    if let Some(meta) = self.handle_datagram(m, p, rgb_out) {
-                        latest = Some(meta);
-                    }
+                Ok((m, p)) => self.handle_datagram(m, p),
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                Err(e) => {
+                    drain_res = Err(e);
+                    break;
                 }
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break Ok(()),
-                Err(e) => break Err(e),
             }
-        };
-        let _ = self.socket.set_nonblocking(false);
-        let _ = self.socket.set_read_timeout(Some(Duration::from_millis(20)));
+        }
+        self.socket.set_nonblocking(false)?;
         drain_res?;
 
-        Ok(latest)
+        Ok(self.decode_latest(rgb_out))
     }
 
-    fn handle_datagram(
-        &mut self,
-        len: usize,
-        peer: SocketAddr,
-        rgb_out: &mut [u8],
-    ) -> Option<ReceivedMeta> {
+    fn handle_datagram(&mut self, len: usize, peer: SocketAddr) {
         if len >= DISCOVER_QUERY.len() && &self.pkt_buf[..DISCOVER_QUERY.len()] == DISCOVER_QUERY {
             let _ = self.socket.send_to(DISCOVER_REPLY, peer);
             self.counters.discoveries = self.counters.discoveries.saturating_add(1);
-            return None;
+            return;
         }
-        self.ingest_packet(len, rgb_out)
+        self.assemble_packet(len);
     }
 
-    /// Feeds one raw UDP packet into the reassembler, recovering single-loss FEC blocks and
-    /// decoding into `rgb_out` when complete.
+    #[cfg(test)]
     pub fn ingest_packet(&mut self, len: usize, rgb_out: &mut [u8]) -> Option<ReceivedMeta> {
+        self.assemble_packet(len)?;
+        self.decode_latest(rgb_out)
+    }
+
+    fn assemble_packet(&mut self, len: usize) -> Option<()> {
         let hdr = parse_header(&self.pkt_buf[..len])?;
         let max_slot_chunks = self.slots.first().map_or(0, FrameSlot::max_chunks);
         let total_chunks = hdr.total_chunks as usize;
@@ -340,8 +350,9 @@ impl UdpFrameReceiver {
             i
         } else {
             let best_evict = (0..self.slots.len())
+                .filter(|&i| self.slots[i].seq == 0 || self.slots[i].seq != self.best_completed_seq)
                 .min_by_key(|&i| (self.slots[i].seq, self.slots[i].last_touch))
-                .unwrap_or(0);
+                .expect("only the newest completed frame can be reserved");
             let evicted = &self.slots[best_evict];
             if evicted.seq != 0 && evicted.received_data_chunks < evicted.total_chunks {
                 self.counters.incomplete_drops = self.counters.incomplete_drops.saturating_add(1);
@@ -396,6 +407,15 @@ impl UdpFrameReceiver {
             return None;
         }
 
+        self.best_completed_seq = slot.seq;
+        self.last_completed_at = Some(now);
+        Some(())
+    }
+
+    fn decode_latest(&mut self, rgb_out: &mut [u8]) -> Option<ReceivedMeta> {
+        let slot = self.slots.iter_mut().find(|s| {
+            s.seq != 0 && s.seq == self.best_completed_seq && s.received_data_chunks == s.total_chunks
+        })?;
         let encoded = &slot.payload[..slot.total_payload_len];
         let dec_t0 = Instant::now();
         let ok = if (slot.flags & FLAG_JPEG) != 0 {
@@ -411,8 +431,6 @@ impl UdpFrameReceiver {
         let decode_us = dec_t0.elapsed().as_micros().min(u32::MAX as u128) as u32;
 
         let meta = if ok {
-            self.best_completed_seq = slot.seq;
-            self.last_completed_at = Some(now);
             self.counters.fec_recovered = self
                 .counters
                 .fec_recovered
@@ -421,6 +439,7 @@ impl UdpFrameReceiver {
                 seq: slot.seq,
                 sender_ts_us: slot.timestamp_us,
                 receipt_at: Some(slot.first_rx_at),
+                sender_age_us: (u64::from(slot.flags >> FRAME_AGE_SHIFT) * FRAME_AGE_UNIT_US) as u32,
                 full_width: slot.full_width,
                 full_height: slot.full_height,
                 side: slot.side,
@@ -575,6 +594,31 @@ mod tests {
         let stale = build_pkt(9, side as u16, 10, 0, 1, FLAG_LZ4, &[0]);
         rx.pkt_buf[..stale.len()].copy_from_slice(&stale);
         assert!(rx.ingest_packet(stale.len(), &mut out).is_none());
+    }
+
+    #[test]
+    fn buffered_frames_only_decode_the_newest_complete_frame() {
+        let side = 64u32;
+        let mut rx = UdpFrameReceiver::bind("127.0.0.1:0", side).unwrap();
+        let src = sample_rgb((side * side * 3) as usize);
+        let mut out = vec![0; src.len()];
+        let sender = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let addr = rx.local_addr().unwrap();
+
+        // The obsolete frame has a complete but deliberately invalid JPEG payload.
+        // A decode attempt would increment decode_errors.
+        let obsolete = build_pkt(10, side as u16, 4, 0, 1, FLAG_JPEG, &[0; 4]);
+        sender.send_to(&obsolete, addr).unwrap();
+        let chunks: Vec<_> = src.chunks(CHUNK_DATA_BYTES).collect();
+        for (idx, bytes) in chunks.iter().enumerate() {
+            let packet = build_pkt(
+                11, side as u16, src.len() as u32, idx as u16, chunks.len() as u16, 0, bytes,
+            );
+            sender.send_to(&packet, addr).unwrap();
+        }
+        assert_eq!(rx.recv_latest(&mut out).unwrap().unwrap().seq, 11);
+        assert_eq!(rx.drain_counters().decode_errors, 0);
+        assert_eq!(out, src);
     }
 
     #[test]
@@ -746,6 +790,7 @@ mod tests {
 
         // Stream frame 1 with a dropped chunk inside block 0 -> XOR FEC must recover & decode cleanly.
         let chunks: Vec<&[u8]> = jpg1.chunks(CHUNK_DATA_BYTES).collect();
+        let frame_flags = FLAG_JPEG | (375 << FRAME_AGE_SHIFT);
         let total = chunks.len() as u16;
         let mut meta = None;
         for (bi, grp) in chunks.chunks(FEC_GROUP_SIZE).enumerate() {
@@ -760,7 +805,7 @@ mod tests {
                 if global_idx == 2 {
                     continue; // drop packet 2 intentionally
                 }
-                let pkt = build_pkt(2, side as u16, jpg1.len() as u32, global_idx as u16, total, FLAG_JPEG, c);
+                let pkt = build_pkt(2, side as u16, jpg1.len() as u32, global_idx as u16, total, frame_flags, c);
                 rx.pkt_buf[..pkt.len()].copy_from_slice(&pkt);
                 meta = rx.ingest_packet(pkt.len(), &mut decoded1).or(meta);
             }
@@ -770,13 +815,16 @@ mod tests {
                 jpg1.len() as u32,
                 total + bi as u16,
                 total,
-                FLAG_JPEG | FLAG_FEC_PARITY,
+                frame_flags | FLAG_FEC_PARITY,
                 &parity,
             );
             rx.pkt_buf[..p_pkt.len()].copy_from_slice(&p_pkt);
             meta = rx.ingest_packet(p_pkt.len(), &mut decoded1).or(meta);
         }
-        assert_eq!(meta.expect("JPEG FEC frame must complete").seq, 2);
+        let meta = meta.expect("JPEG FEC frame must complete");
+        assert_eq!(meta.seq, 2);
+        assert_eq!(meta.sender_age_us, 12_000);
+        assert_eq!(meta.receipt_at.unwrap() - meta.estimated_sample_time(), Duration::from_millis(12));
 
         // Verify full chroma preservation + PC2 post-processing (grade + TemporalMemory CMC).
         let center_px = ((340 * side + (340 - 32 + 20)) * 3) as usize;
@@ -795,7 +843,6 @@ mod tests {
             side as u32,
             crate::config::MemoryConfig::default(),
             crate::config::DetectionConfig::default(),
-            crate::config::CurveConfig::default(),
         );
         let d0 = crate::classify::FrameDetections::default();
         assert!(mem.update(&decoded0, side, 16_000, 2560, 1440, (0, 0), false, &d0).is_none());

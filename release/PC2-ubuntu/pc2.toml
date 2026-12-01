@@ -37,16 +37,15 @@ init_counts_per_px = 1.15
 
 [curve]
 # ABCurves commitment interval in milliseconds (8, 16, or 32):
-commitment_ms = 16
-# Trajectory playback speed (1.0 = native timing, 2.0 = twice as fast):
-playback_speed = 1.20
+commitment_ms = 8
 # Nominal perspective HFOV seed in degrees for pixel->angular conversion (adaptive via X/Y scale):
 seed_hfov_deg = 83.0
-# Optional manual deadband / lead overrides (0.0 lets native ABCurves handle settling & pursuit directly):
-deadband_enter_px = 0.0
-deadband_exit_px = 0.0
-lead_ms = 0.0
-max_lead_px = 36.0
+# Stationary entry and exit thresholds in capture pixels.
+deadband_enter_px = 1.5
+deadband_exit_px = 2.75
+# Extra latency allowance in milliseconds for moving observations.
+lead_ms = 20.0
+max_lead_px = 24.0
 
 [makcu]
 # Serial port ("auto" for Medius USB VID/PID discovery, or explicit e.g. "COM4" / "/dev/ttyACM0"):

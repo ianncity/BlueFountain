@@ -61,7 +61,6 @@ pub struct MemoryConfig {
 #[serde(default)]
 pub struct CurveConfig {
     pub commitment_ms: u32,
-    pub playback_speed: f64,
     pub seed_hfov_deg: f32,
     pub deadband_enter_px: f32,
     pub deadband_exit_px: f32,
@@ -139,13 +138,12 @@ impl Default for MemoryConfig {
 impl Default for CurveConfig {
     fn default() -> Self {
         Self {
-            commitment_ms: 16,
-            playback_speed: 1.20,
+            commitment_ms: 8,
             seed_hfov_deg: 83.0,
-            deadband_enter_px: 0.0,
-            deadband_exit_px: 0.0,
-            lead_ms: 0.0,
-            max_lead_px: 36.0,
+            deadband_enter_px: 1.5,
+            deadband_exit_px: 2.75,
+            lead_ms: 20.0,
+            max_lead_px: 24.0,
         }
     }
 }
@@ -256,14 +254,14 @@ impl Config {
                 "fixed_counts_per_px needs positive finite X and Y values"
             );
         }
-        assert!(
-            self.curve.playback_speed.is_finite(),
-            "playback_speed must be finite"
-        );
-        self.curve.playback_speed = self.curve.playback_speed.clamp(1.0, 2.0);
+        self.curve.deadband_enter_px = self.curve.deadband_enter_px.clamp(0.0, 16.0);
+        self.curve.deadband_exit_px =
+            self.curve.deadband_exit_px.clamp(self.curve.deadband_enter_px, 24.0);
+        self.curve.lead_ms = self.curve.lead_ms.clamp(0.0, 100.0);
+        self.curve.max_lead_px = self.curve.max_lead_px.clamp(0.0, 100.0);
         self.curve.commitment_ms = match self.curve.commitment_ms {
             8 | 16 | 32 => self.curve.commitment_ms,
-            _ => 16,
+            _ => CurveConfig::default().commitment_ms,
         };
         self.curve.seed_hfov_deg = self.curve.seed_hfov_deg.clamp(30.0, 140.0);
         self.makcu.mouse_scale = self.makcu.mouse_scale.clamp(1, 255);

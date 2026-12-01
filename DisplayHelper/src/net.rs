@@ -26,6 +26,8 @@ pub const FEC_GROUP_SIZE: usize = 16;
 pub const FLAG_LZ4: u16 = 1 << 0;
 pub const FLAG_FEC_PARITY: u16 = 1 << 1;
 pub const FLAG_JPEG: u16 = 1 << 2;
+const FRAME_AGE_SHIFT: u32 = 3;
+const FRAME_AGE_UNIT_US: u128 = 32;
 
 /// Metadata accompanying a captured frame.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -60,7 +62,13 @@ impl UdpFrameSender {
     }
 
     /// Encodes `rgb` as JPEG 4:4:4 in RAM and transmits data chunks + 1 XOR parity packet per 16-chunk block.
-    pub fn send_frame(&mut self, meta: FrameMeta, rgb: &[u8], quality: u8) -> io::Result<usize> {
+    pub fn send_frame(
+        &mut self,
+        meta: FrameMeta,
+        rgb: &[u8],
+        quality: u8,
+        sampled_at: Instant,
+    ) -> io::Result<usize> {
         encode_jpeg_444(rgb, meta.side, quality, &mut self.compressed)?;
         let payload = self.compressed.as_slice();
         let total_len = u32::try_from(payload.len())
@@ -78,13 +86,17 @@ impl UdpFrameSender {
         let mut idx_in_block = 0usize;
         self.parity.fill(0);
 
+        // The upper bits carry local processing time; the three format bits stay unchanged.
+        let age_ticks = sampled_at.elapsed().as_micros() / FRAME_AGE_UNIT_US;
+        let age_ticks = age_ticks.min(u128::from(u16::MAX >> FRAME_AGE_SHIFT)) as u16;
+        let flags = FLAG_JPEG | (age_ticks << FRAME_AGE_SHIFT);
         for (idx, chunk) in payload.chunks(CHUNK_DATA_BYTES).enumerate() {
             write_chunk(
                 meta,
                 total_len,
                 idx as u16,
                 total_u16,
-                FLAG_JPEG,
+                flags,
                 chunk,
                 &mut self.packet,
             );
@@ -102,7 +114,7 @@ impl UdpFrameSender {
                     total_len,
                     parity_idx,
                     total_u16,
-                    FLAG_JPEG | FLAG_FEC_PARITY,
+                    flags | FLAG_FEC_PARITY,
                     &self.parity,
                     &mut self.packet,
                 );
@@ -328,7 +340,8 @@ mod tests {
             full_height: 1440,
             side: side as u16,
         };
-        let sent = sender.send_frame(meta, &rgb, 90).unwrap();
+        let sampled_at = Instant::now() - Duration::from_millis(4);
+        let sent = sender.send_frame(meta, &rgb, 90, sampled_at).unwrap();
         assert!(sent > encoded.len());
 
         let mut pkt = [0u8; MAX_DATAGRAM_BYTES + 16];
@@ -337,5 +350,6 @@ mod tests {
         assert_eq!(&pkt[..4], &MAGIC);
         let flags = u16::from_le_bytes(pkt[30..32].try_into().unwrap());
         assert_ne!(flags & FLAG_JPEG, 0);
+        assert!(u128::from(flags >> FRAME_AGE_SHIFT) * FRAME_AGE_UNIT_US >= 4000);
     }
 }

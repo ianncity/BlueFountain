@@ -1224,7 +1224,6 @@ mod tests {
             736,
             crate::config::MemoryConfig::default(),
             DetectionConfig::default(),
-            crate::config::CurveConfig::default(),
         );
         assert!(memory.update(&[], 736, 1, 2560, 1440, (0, 0), false, &dets).is_some());
     }

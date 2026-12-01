@@ -12,8 +12,8 @@ use crate::config::CurveConfig;
 use crate::types::Point;
 
 const PI_F64: f64 = std::f64::consts::PI;
-const SETTLE_RADIUS_PX: f64 = 10.0;
-const SETTLE_COUNTS_PER_REPORT: i32 = 4;
+const STATIONARY_SPEED_PX_S: f32 = 45.0;
+const MAX_PREDICTION_MS: f32 = 160.0;
 
 /// Target payload fed from vision thread to `CurveSession`.
 #[derive(Clone, Copy, Debug)]
@@ -21,6 +21,7 @@ pub struct ObservationTarget {
     pub error_px: Point,
     pub counts_per_px: Point,
     pub full_width: u16,
+    pub velocity_px_s: Point,
 }
 
 /// Stateful per-session trajectory generator backed purely by `abcurves.dll` (`Planner` + `SegmentController`).
@@ -29,15 +30,15 @@ pub struct CurveSession<'a> {
     cfg: CurveConfig,
     samples: VecDeque<Sample>,
     tick_us: i64,
-    last_receipt_us: i64,
-    #[cfg(test)]
-    last_capture_us: i64,
-    had_target: bool,
-    playback_phase: f64,
-    settle_counts: Option<(i32, i32)>,
+    last_observation: Option<(i64, Vec2)>,
+    started: bool,
+    available: bool,
+    on_target: bool,
+    static_bias: Vec2,
     rem_x: f64,
     rem_y: f64,
-    last_dev_scale: Point,
+    device_gain: Vec2,
+    segment_gain: Vec2,
     last_full_width: u16,
 }
 
@@ -105,10 +106,11 @@ impl<'a> CurveSession<'a> {
         .map_err(|e| format!("ABCurves Planner::new: {e}"))
     }
 
-    /// Binds a `SegmentController` to `planner` with `Latest` observation ordering.
+    /// Result order is enforced by PC2. A timeout can precede a fresh result
+    /// from an earlier capture, so the native controller accepts that capture time.
     pub fn new(planner: &'a mut Planner, cfg: CurveConfig) -> Result<Self, String> {
         let opts = SegmentOptions {
-            ordering: ObservationOrdering::Latest,
+            ordering: ObservationOrdering::Caller,
             max_age_us: 250_000,
             inactivity_timeout_us: 220_000,
             observation_capacity: 64,
@@ -120,15 +122,15 @@ impl<'a> CurveSession<'a> {
             cfg,
             samples: VecDeque::with_capacity(64),
             tick_us: 0,
-            last_receipt_us: 0,
-            #[cfg(test)]
-            last_capture_us: 0,
-            had_target: false,
-            playback_phase: 0.0,
-            settle_counts: None,
+            last_observation: None,
+            started: false,
+            available: false,
+            on_target: false,
+            static_bias: Vec2::default(),
             rem_x: 0.0,
             rem_y: 0.0,
-            last_dev_scale: Point::new(1.15, 1.15),
+            device_gain: Vec2::default(),
+            segment_gain: Vec2::default(),
             last_full_width: 2560,
         })
     }
@@ -139,119 +141,132 @@ impl<'a> CurveSession<'a> {
         let _ = self.ctrl.reset_segment_session();
         self.samples.clear();
         self.tick_us = 0;
-        self.last_receipt_us = 0;
-        #[cfg(test)]
-        {
-            self.last_capture_us = 0;
-        }
-        self.had_target = false;
-        self.playback_phase = 0.0;
-        self.settle_counts = None;
+        self.last_observation = None;
+        self.started = false;
+        self.available = false;
+        self.on_target = false;
+        self.static_bias = Vec2::default();
         self.rem_x = 0.0;
         self.rem_y = 0.0;
     }
 
-    /// Projects the observed target from the frame's camera position to the end of
-    /// the currently committed segment, where the next native observation is resolved.
-    pub fn observe(
-        &mut self,
-        target: ObservationTarget,
-        sent_since_frame: (i32, i32),
-    ) -> Result<(), String> {
-        if target.full_width >= 320 {
-            self.last_full_width = target.full_width;
-        }
-        self.last_dev_scale = target.counts_per_px;
-        let common_to_px = COMMON_RADIANS_PER_COUNT
-            * focal_px_from_hfov(self.last_full_width, self.cfg.seed_hfov_deg);
-        let mut error =
-            pixels_to_common_counts(target.error_px, self.last_full_width, self.cfg.seed_hfov_deg);
-        error.x -= f64::from(sent_since_frame.0) / (common_to_px * f64::from(target.counts_per_px.x));
-        error.y += f64::from(sent_since_frame.1) / (common_to_px * f64::from(target.counts_per_px.y));
+    pub fn unavailable(&mut self) -> Result<(), String> {
+        self.on_target = false;
+        self.static_bias = Vec2::default();
+        self.submit_unavailable(self.tick_us)
+    }
 
-        // Finish small residuals directly. The native trajectory can settle several pixels away.
-        let settle_radius = SETTLE_RADIUS_PX / common_to_px;
-        if error.x * error.x + error.y * error.y <= settle_radius * settle_radius {
-            if self.had_target {
-                self.reset();
-            }
-            self.settle_counts = Some((
-                (error.x * common_to_px * f64::from(target.counts_per_px.x)).round() as i32,
-                (-error.y * common_to_px * f64::from(target.counts_per_px.y)).round() as i32,
-            ));
-            return Ok(());
-        }
-        self.settle_counts = None;
-
-        let origin_us = self
-            .ctrl
-            .state()
-            .map_err(|e| format!("state: {e}"))?
-            .relative_origin_latest_us;
-        for sample in &self.samples {
-            error.x -= sample.displacement.x;
-            error.y -= sample.displacement.y;
-        }
-
-        // Multiple frames received during the same commitment share one origin.
-        // Replace the pending observation so the newest frame wins.
-        if self.had_target && origin_us == self.last_receipt_us {
+    fn submit_unavailable(&mut self, capture_us: i64) -> Result<(), String> {
+        if self.available {
             self.ctrl
-                .clear_pending_observations()
-                .map_err(|e| format!("clear pending: {e}"))?;
-        }
-        self.ctrl
-            .relative(error, origin_us, origin_us)
-            .map_err(|e| format!("relative({error:?}): {e}"))?;
-        self.had_target = true;
-        self.last_receipt_us = origin_us;
-        #[cfg(test)]
-        {
-            self.last_capture_us = origin_us;
+                .unavailable(capture_us, self.tick_us, false)
+                .map_err(|e| format!("unavailable: {e}"))?;
+            self.available = false;
+            self.last_observation = None;
         }
         Ok(())
     }
 
-    /// Consumes the next 1 ms ABCurves trajectory sample and converts it into calibrated integer
-    /// MAKCU mouse counts `(dx, dy)` (Y-down), preserving sub-count fractional remainders.
-    pub fn step_1ms(&mut self) -> Result<(i32, i32), String> {
-        if let Some((x, y)) = &mut self.settle_counts {
-            let dx = (*x).clamp(-SETTLE_COUNTS_PER_REPORT, SETTLE_COUNTS_PER_REPORT);
-            let dy = (*y).clamp(-SETTLE_COUNTS_PER_REPORT, SETTLE_COUNTS_PER_REPORT);
-            *x -= dx;
-            *y -= dy;
-            return Ok((dx, dy));
+    #[cfg(test)]
+    fn observe(&mut self, target: ObservationTarget, sent: (i32, i32)) -> Result<(), String> {
+        self.observe_frame(target, sent, 0)
+    }
+
+    /// Submits an angular error at the last output boundary. Its origin is the
+    /// emitted sample, while the rest of the current native segment stays committed.
+    pub fn observe_frame(
+        &mut self,
+        target: ObservationTarget,
+        sent_since_frame: (i32, i32),
+        frame_age_us: i64,
+    ) -> Result<(), String> {
+        if target.full_width >= 320 {
+            self.last_full_width = target.full_width;
         }
-        if !self.had_target {
-            return Ok((0, 0));
-        }
-        self.playback_phase += self.cfg.playback_speed;
-        let steps = self.playback_phase.trunc() as usize;
-        self.playback_phase -= steps as f64;
         let common_to_px = COMMON_RADIANS_PER_COUNT
             * focal_px_from_hfov(self.last_full_width, self.cfg.seed_hfov_deg);
-        for _ in 0..steps {
-            if self.samples.is_empty() {
-                let seg = self
-                    .ctrl
-                    .next_segment()
-                    .map_err(|e| format!("next_segment: {e}"))?;
-                self.samples.extend(seg.samples().iter().copied());
-            }
-            let Some(sample) = self.samples.pop_front() else {
-                break;
-            };
-            self.tick_us = sample.timestamp_us.max(self.tick_us);
-            self.rem_x += sample.displacement.x * common_to_px * f64::from(self.last_dev_scale.x);
-            // ABCurves Y is positive up, while mouse Y is positive down.
-            self.rem_y -= sample.displacement.y * common_to_px * f64::from(self.last_dev_scale.y);
+        self.device_gain = Vec2 {
+            x: common_to_px * f64::from(target.counts_per_px.x),
+            y: common_to_px * f64::from(target.counts_per_px.y),
+        };
+        let capture_us = self.tick_us.saturating_sub(frame_age_us).max(0);
+        let velocity = target.velocity_px_s;
+        let stationary = velocity.x * velocity.x + velocity.y * velocity.y
+            < STATIONARY_SPEED_PX_S * STATIONARY_SPEED_PX_S;
+        let horizon_s = (frame_age_us as f32 * 0.001 + self.cfg.lead_ms)
+            .min(MAX_PREDICTION_MS) * 0.001;
+        let mut px = target.error_px;
+        if !stationary {
+            let lead = self.cfg.max_lead_px;
+            px.x += (velocity.x * horizon_s).clamp(-lead, lead);
+            px.y += (velocity.y * horizon_s).clamp(-lead, lead);
         }
 
-        let ix = (self.rem_x.trunc() as i32).clamp(-512, 512);
-        let iy = (self.rem_y.trunc() as i32).clamp(-512, 512);
+        let mut error = pixels_to_common_counts(px, self.last_full_width, self.cfg.seed_hfov_deg);
+        error.x -= f64::from(sent_since_frame.0) / self.device_gain.x;
+        error.y += f64::from(sent_since_frame.1) / self.device_gain.y;
+        let radius_px = (error.x * error.x + error.y * error.y).sqrt() * common_to_px;
+        let threshold = if self.on_target {
+            self.cfg.deadband_exit_px
+        } else {
+            self.cfg.deadband_enter_px
+        };
+        self.on_target = stationary && radius_px <= f64::from(threshold);
+        if self.on_target {
+            self.static_bias = Vec2::default();
+            return self.submit_unavailable(capture_us);
+        }
+
+        // Correct small residuals through the learned planner. A bounded bias
+        // helps it finish a static movement without chasing frame-by-frame noise.
+        if stationary && radius_px < 16.0 {
+            let limit = 6.0 / common_to_px;
+            self.static_bias.x = (0.88 * self.static_bias.x + 0.24 * error.x).clamp(-limit, limit);
+            self.static_bias.y = (0.88 * self.static_bias.y + 0.24 * error.y).clamp(-limit, limit);
+        } else {
+            self.static_bias = Vec2::default();
+        }
+        error.x += self.static_bias.x;
+        error.y += self.static_bias.y;
+
+        if self.last_observation.is_some_and(|(last_capture, last)| {
+            last_capture == capture_us && last.x == error.x && last.y == error.y
+        }) {
+            return Ok(());
+        }
+        self.ctrl
+            .relative(error, capture_us, self.tick_us)
+            .map_err(|e| format!("relative({error:?} @ {capture_us}/{}) failed: {e}", self.tick_us))?;
+        self.started = true;
+        self.available = true;
+        self.last_observation = Some((capture_us, error));
+        Ok(())
+    }
+
+    /// Consumes one native 1 ms sample and preserves fractional device counts.
+    pub fn step_1ms(&mut self) -> Result<(i32, i32), String> {
+        if !self.started {
+            return Ok((0, 0));
+        }
+        if self.samples.is_empty() {
+            let seg = self
+                .ctrl
+                .next_segment()
+                .map_err(|e| format!("next_segment: {e}"))?;
+            self.segment_gain = self.device_gain;
+            self.samples.extend(seg.samples().iter().copied());
+        }
+        let Some(sample) = self.samples.pop_front() else {
+            return Ok((0, 0));
+        };
+        self.tick_us = sample.timestamp_us;
+        self.rem_x += sample.displacement.x * self.segment_gain.x;
+        self.rem_y -= sample.displacement.y * self.segment_gain.y;
+
+        let ix = (self.rem_x.round() as i32).clamp(-512, 512);
+        let iy = (self.rem_y.round() as i32).clamp(-512, 512);
         self.rem_x -= ix as f64;
         self.rem_y -= iy as f64;
-
         Ok((ix, iy))
     }
 }
@@ -305,13 +320,149 @@ mod tests {
 
     #[test]
     #[ignore = "loads bundled abcurves library"]
+    fn closed_loop_tracking_replay() {
+        use crate::classify::{BodyCandidate, FrameDetections};
+        use crate::config::{DetectionConfig, MemoryConfig};
+        use crate::memory::TemporalMemory;
+        use crate::types::Rect;
+
+        prepare_test_abcurves_lib();
+
+        let scale = [2.4f32, 1.6];
+        let cfg = CurveConfig::default();
+        let model = CurveSession::load_model(cfg.commitment_ms, None).unwrap();
+        for seed in [7, 19, 23] {
+            for (delay, frame_ms, speed, climb) in [
+                (35, 33, 0.0, 0.0),
+                (85, 33, 0.0, 0.0),
+                (55, 33, 35.0, 0.0),
+                (55, 33, 160.0, 0.0),
+                (55, 33, 125.0, 60.0),
+                (25, 33, 260.0, 0.0),
+                (55, 33, 260.0, 0.0),
+                (90, 33, 260.0, 0.0),
+                (90, 16, 260.0, 0.0),
+            ] {
+                let mut planner = CurveSession::create_planner(&model, seed).unwrap();
+                let mut curve = CurveSession::new(&mut planner, cfg.clone()).unwrap();
+                let mut memory = TemporalMemory::new(
+                    736,
+                    MemoryConfig { fixed_counts_per_px: Some(scale), ..MemoryConfig::default() },
+                    DetectionConfig::default(),
+                );
+                let target = |ms: usize| {
+                    let cycle_ms = (ms % 1200) as f32;
+                    let travel_ms = if cycle_ms <= 600.0 { cycle_ms } else { 1200.0 - cycle_ms };
+                    Point::new(120.0 - travel_ms * speed * 0.001, -30.0 + travel_ms * climb * 0.001)
+                };
+                let (mut x, mut y) = (0, 0);
+                let mut history = vec![(0, 0); 2000];
+                let mut last_frame_counts = (0, 0);
+                let mut errors = Vec::new();
+                let mut worst_stationary_report = 0;
+                let mut straight_errors = Vec::new();
+                let mut first_dwell = None;
+                let mut on_target_ms = 0;
+                let mut pending_reversal = None;
+                let mut on_target_streak = 0;
+                let mut reversal_recovery_ms = [None; 2];
+                const TARGET_RADIUS_PX: f32 = 5.0;
+                let measurement_start = if speed == 0.0 { 950 } else { 650 };
+                for ms in 0..history.len() {
+                    history[ms] = (x, y);
+                    if ms >= delay && (ms - delay) % frame_ms == 0 {
+                        let capture_ms = ms - delay;
+                        let at_capture = history[capture_ms];
+                        let world = target(capture_ms);
+                        let n = [0.0, 1.6, -1.1, 0.4, -1.5, 0.9][capture_ms / frame_ms % 6];
+                        let head = Rect {
+                            x: 368.0 + world.x - at_capture.0 as f32 / scale[0] + n - TARGET_RADIUS_PX,
+                            y: 368.0 + world.y - at_capture.1 as f32 / scale[1] - n * 0.65 - TARGET_RADIUS_PX,
+                            w: 2.0 * TARGET_RADIUS_PX,
+                            h: 2.0 * TARGET_RADIUS_PX,
+                        };
+                        let frame = FrameDetections {
+                            bodies: vec![BodyCandidate {
+                                bounds: head, head: Some(head), torso: None, legs_count: 0,
+                                legs: [Rect::default(); 2], score: 0.94,
+                            }],
+                            ..Default::default()
+                        };
+                        let between_frames = (at_capture.0 - last_frame_counts.0, at_capture.1 - last_frame_counts.1);
+                        last_frame_counts = at_capture;
+                        let aim = memory.update(&[], 736, capture_ms as u64 * 1000 + 1, 2560, 1440, between_frames, false, &frame).unwrap();
+                        curve.observe_frame(
+                            ObservationTarget {
+                                error_px: aim.error_px,
+                                counts_per_px: aim.counts_per_px,
+                                full_width: aim.full_width,
+                                velocity_px_s: aim.vel_px_s,
+                            },
+                            (x - at_capture.0, y - at_capture.1),
+                            delay as i64 * 1000,
+                        ).unwrap();
+                    }
+                    let (dx, dy) = curve.step_1ms().unwrap();
+                    x += dx;
+                    y += dy;
+                    let cursor = Point::new(x as f32 / scale[0], y as f32 / scale[1]);
+                    let error = target(ms).dist(cursor);
+                    let on_target = error <= TARGET_RADIUS_PX;
+                    on_target_streak = if on_target { on_target_streak + 1 } else { 0 };
+                    if on_target_streak == 20 {
+                        first_dwell.get_or_insert(ms + 1 - on_target_streak);
+                    }
+                    if speed > 0.0 && matches!(ms, 600 | 1200) {
+                        pending_reversal = Some((ms, false));
+                        on_target_streak = 0;
+                    }
+                    if let Some((turn, left_target)) = &mut pending_reversal {
+                        *left_target |= !on_target;
+                        if *left_target && on_target_streak == 20 {
+                            reversal_recovery_ms[*turn / 600 - 1] = Some(ms + 1 - on_target_streak - *turn);
+                            pending_reversal = None;
+                        }
+                    }
+                    if ms >= measurement_start {
+                        errors.push(error);
+                        on_target_ms += usize::from(on_target);
+                        if ms % 600 >= 250 && ms % 600 <= 549 {
+                            straight_errors.push(error);
+                        }
+                        worst_stationary_report = worst_stationary_report.max(dx.abs().max(dy.abs()));
+                    }
+                }
+                let rms = (errors.iter().map(|v| v * v).sum::<f32>() / errors.len() as f32).sqrt();
+                errors.sort_by(f32::total_cmp);
+                let p95 = errors[errors.len() * 95 / 100];
+                let straight = (straight_errors.iter().map(|v| v * v).sum::<f32>() / straight_errors.len() as f32).sqrt();
+                let dwell_pct = on_target_ms as f32 * 100.0 / errors.len() as f32;
+                eprintln!(
+                    "seed={seed} delay={delay}ms frame interval={frame_ms}ms velocity=({speed},{climb})px/s \
+                     rms={rms:.1}px p95={p95:.1}px straight RMS={straight:.1}px dwell={dwell_pct:.1}% \
+                     first 20ms dwell={first_dwell:?}ms recoveries={reversal_recovery_ms:?}ms"
+                );
+                if speed == 0.0 {
+                    assert!(p95 <= 2.5, "stationary error={p95:.1}px");
+                    assert_eq!(worst_stationary_report, 0);
+                    assert!(dwell_pct >= 99.0);
+                } else if frame_ms == 33 && (speed < 260.0 || delay == 90) {
+                    assert!(straight <= 8.0, "steady pursuit RMS={straight:.1}px");
+                    assert!(p95 <= if delay > 60 { 54.0 } else { 28.0 });
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "loads bundled abcurves library"]
     fn late_inference_with_intermittent_detections_still_moves() {
         use crate::makcu_out::SentCounts;
         use crate::{ControlFrames, ControlUpdate, SharedSnapshot};
         use std::time::{Duration, Instant};
 
         prepare_test_abcurves_lib();
-        let model = CurveSession::load_model(16, None).unwrap();
+        let model = CurveSession::load_model(CurveConfig::default().commitment_ms, None).unwrap();
         let mut planner = CurveSession::create_planner(&model, 7).unwrap();
         let mut curve = CurveSession::new(&mut planner, CurveConfig::default()).unwrap();
         let mut frames = ControlFrames::default();
@@ -323,18 +474,19 @@ mod tests {
             if ms % 33 == 0 {
                 snapshot = Some(SharedSnapshot {
                     frame_seq: ms / 33,
-                    received_at: now - Duration::from_millis(210),
-                    sent_at_receive: SentCounts::default(),
+                    sampled_at: now - Duration::from_millis(210),
+                    sent_at_sample: SentCounts::default(),
                     target: (ms % 66 == 0 && ms < 180).then(|| ObservationTarget {
                         error_px: Point::new(160.0 - x as f32 / 1.5, 0.0),
                         counts_per_px: Point::new(1.5, 1.5),
                         full_width: 2560,
+                        velocity_px_s: Point::default(),
                     }),
                 });
             }
             match frames.update(snapshot, now) {
-                ControlUpdate::Observe(target, _) => curve.observe(target, (0, 0)).unwrap(),
-                ControlUpdate::Clear => curve.reset(),
+                ControlUpdate::Observe(target, _, age) => curve.observe_frame(target, (0, 0), age.as_micros() as i64).unwrap(),
+                ControlUpdate::Clear => curve.unavailable().unwrap(),
                 ControlUpdate::Keep => {}
             }
             let (dx, _) = curve.step_1ms().unwrap();
@@ -342,7 +494,7 @@ mod tests {
             if ms == 131 {
                 assert!(x > 40, "intermittent detections should have produced a flick, got {x} counts");
             }
-            if ms >= 231 {
+            if ms >= 248 {
                 assert_eq!(dx, 0, "a third consecutive miss clears pending movement");
             }
         }
@@ -352,7 +504,7 @@ mod tests {
     #[ignore = "loads bundled abcurves library"]
     fn delayed_frames_do_not_reapply_emitted_mouse_movement() {
         prepare_test_abcurves_lib();
-        let model = CurveSession::load_model(16, None).unwrap();
+        let model = CurveSession::load_model(CurveConfig::default().commitment_ms, None).unwrap();
         let target = Point::new(220.0, -95.0);
         let scale = Point::new(1.5, 2.0);
         let focal = focal_px_from_hfov(2560, 83.0);
@@ -361,17 +513,17 @@ mod tests {
             (aim.x * COMMON_RADIANS_PER_COUNT * focal) as f32 * scale.x,
             -(aim.y * COMMON_RADIANS_PER_COUNT * focal) as f32 * scale.y,
         );
-        let measure = |delay: usize, speed: f64, compensate: bool| {
+        let measure = |delay: usize, compensate: bool| {
             let mut planner = CurveSession::create_planner(&model, 7).unwrap();
             let mut session = CurveSession::new(
                 &mut planner,
-                CurveConfig { playback_speed: speed, ..CurveConfig::default() },
+                CurveConfig::default(),
             )
             .unwrap();
-            let mut history = vec![(0, 0); 601];
+            let mut history = vec![(0, 0); 901];
             let mut peak_x = 0;
             let mut first_move = None;
-            for ms in 0..600 {
+            for ms in 0..900 {
                 let sent = history[ms];
                 if ms >= delay && (ms - delay) % 25 == 0 {
                     let at_frame = history[ms - delay];
@@ -379,13 +531,15 @@ mod tests {
                     let pitch = (aim.y * COMMON_RADIANS_PER_COUNT) + f64::from(at_frame.1) / f64::from(scale.y) / focal;
                     let x = yaw.tan();
                     let y = pitch.tan() * (1.0 + x * x).sqrt();
-                    session.observe(
+                    session.observe_frame(
                         ObservationTarget {
                             error_px: Point::new((x * focal) as f32, (-y * focal) as f32),
                             counts_per_px: scale,
                             full_width: 2560,
+                            velocity_px_s: Point::default(),
                         },
                         if compensate { (sent.0 - at_frame.0, sent.1 - at_frame.1) } else { (0, 0) },
+                        delay as i64 * 1000,
                     ).unwrap();
                 }
                 let (dx, dy) = session.step_1ms().unwrap();
@@ -395,17 +549,15 @@ mod tests {
                 history[ms + 1] = (sent.0 + dx, sent.1 + dy);
                 peak_x = peak_x.max(history[ms + 1].0);
             }
-            (history[600], peak_x, first_move.unwrap())
+            (history[900], peak_x, first_move.unwrap())
         };
 
-        let (landed, peak, onset) = measure(70, 1.20, true);
-        let (_, stale_peak, _) = measure(70, 1.20, false);
-        let (_, _, native_onset) = measure(70, 1.0, true);
-        eprintln!("70ms delay: landed={landed:?}, expected={expected:?}, peak={peak}, stale peak={stale_peak}, onset={onset}ms vs {native_onset}ms");
-        assert!((landed.0 as f32 - expected.x).abs() <= 1.0);
-        assert!((landed.1 as f32 - expected.y).abs() <= 1.0);
+        let (landed, peak, onset) = measure(70, true);
+        let (_, stale_peak, _) = measure(70, false);
+        eprintln!("70ms delay: landed={landed:?}, expected={expected:?}, peak={peak}, stale peak={stale_peak}, onset={onset}ms");
+        assert!((landed.0 as f32 - expected.x).abs() <= 4.0);
+        assert!((landed.1 as f32 - expected.y).abs() <= 4.0);
         assert!(peak < stale_peak);
-        assert!(onset + 8 <= native_onset);
     }
 
     #[test]
@@ -424,6 +576,7 @@ mod tests {
                     error_px: Point::new(140.0, -30.0),
                     counts_per_px: Point::new(1.5, 1.5),
                     full_width: 2560,
+                    velocity_px_s: Point::default(),
                 }, (0, 0),
             )
             .expect("submit observation");
@@ -472,6 +625,7 @@ mod tests {
                             error_px: Point::new(err_px, 0.0),
                             counts_per_px: Point::new(cpp, cpp),
                             full_width: 2560,
+                            velocity_px_s: Point::default(),
                         }, (0, 0),
                     )
                     .expect("submit moving target");
@@ -506,7 +660,7 @@ mod tests {
     fn abcurves_dll_flicks_across_full_640_circle_humanlike() {
         prepare_test_abcurves_lib();
 
-        let model = CurveSession::load_model(16, None).expect("load 16ms model");
+        let model = CurveSession::load_model(CurveConfig::default().commitment_ms, None).expect("load 16ms model");
         let mut planner = CurveSession::create_planner(&model, 19).expect("create planner");
         let mut session =
             CurveSession::new(&mut planner, CurveConfig::default()).expect("controller");
@@ -528,6 +682,7 @@ mod tests {
                             error_px: Point::new(rem_x, rem_y),
                             counts_per_px: Point::new(cpp, cpp),
                             full_width: 2560,
+                            velocity_px_s: Point::default(),
                         }, (0, 0),
                     )
                     .expect("observe");
@@ -568,6 +723,7 @@ mod tests {
                     error_px: Point::new(120.0, 40.0),
                     counts_per_px: Point::new(1.5, 1.5),
                     full_width: 2560,
+                    velocity_px_s: Point::default(),
                 }, (0, 0),
             )
             .unwrap();
@@ -579,6 +735,7 @@ mod tests {
                         error_px: Point::new(120.0, 40.0),
                         counts_per_px: Point::new(1.5, 1.5),
                         full_width: 2560,
+                        velocity_px_s: Point::default(),
                     }, (0, 0),
                 );
             }
@@ -591,150 +748,4 @@ mod tests {
         assert!(moved, "trajectory should engage cleanly once target becomes visible");
     }
 
-    #[test]
-    #[ignore = "probes 8ms vs 16ms speed and latency reference_position in abcurves.dll"]
-    fn abcurves_latency_and_speed_probe() {
-        prepare_test_abcurves_lib();
-
-        for &commit_ms in &[8u32, 16u32] {
-            let model = CurveSession::load_model(commit_ms, None).unwrap();
-            let mut planner = CurveSession::create_planner(&model, 7).unwrap();
-            let mut session = CurveSession::new(&mut planner, CurveConfig {
-                commitment_ms: commit_ms,
-                ..CurveConfig::default()
-            })
-            .unwrap();
-
-            let st0 = session.ctrl.state().unwrap();
-            session
-                .observe(
-                    ObservationTarget {
-                        error_px: Point::new(220.0, -50.0),
-                        counts_per_px: Point::new(1.5, 1.5),
-                        full_width: 2560,
-                    }, (0, 0),
-                )
-                .unwrap();
-            let mut onset = None;
-            let mut t90 = None;
-            let mut tx = 0i32;
-            let mut ty = 0i32;
-            for ms in 0..350 {
-                let (dx, dy) = session.step_1ms().unwrap();
-                tx += dx;
-                ty += dy;
-                if onset.is_none() && (dx != 0 || dy != 0) {
-                    onset = Some(ms);
-                }
-                if t90.is_none() && tx >= (220.0 * 1.5 * 0.9) as i32 {
-                    t90 = Some(ms);
-                }
-                if ms == 1 || ms == 50 || ms == 100 || ms == 140 || ms == 200 {
-                    let st = session.ctrl.state().unwrap();
-                    let dg = session.ctrl.diagnostics().unwrap();
-                    eprintln!(
-                        "  commit={commit_ms}ms ms={ms}: tick={} q={} earliest={} latest={} ref=({:.2},{:.2}) res=({:.2},{:.2}) tx={tx}",
-                        session.tick_us,
-                        session.samples.len(),
-                        st.relative_origin_earliest_us,
-                        st.relative_origin_latest_us,
-                        dg.reference_position.x,
-                        dg.reference_position.y,
-                        dg.resolved_target.x,
-                        dg.resolved_target.y,
-                    );
-                }
-            }
-            eprintln!(
-                "commit={commit_ms}ms init=({},{}) | onset={:?}ms t90%={:?}ms | final=({tx},{ty}) target=(330,-75)",
-                st0.relative_origin_earliest_us, st0.relative_origin_latest_us, onset, t90
-            );
-        }
-
-        // Closed-loop benchmark across 8ms vs 16ms commitment and 0/60/120ms detector latency.
-        for &commit_ms in &[8u32, 16u32] {
-            for &latency in &[0usize, 60usize, 120usize] {
-                for &(use_latest, sub_pending, label) in &[
-                    (false, false, "tick+sent"),
-                    (true, true, "latest+sent+q"),
-                ] {
-                    let model = CurveSession::load_model(commit_ms, None).unwrap();
-                    let mut planner = CurveSession::create_planner(&model, 19).unwrap();
-                    let mut session = CurveSession::new(
-                        &mut planner,
-                        CurveConfig {
-                            commitment_ms: commit_ms,
-                            ..CurveConfig::default()
-                        },
-                    )
-                    .unwrap();
-
-                    let cpp = 1.5f32;
-                    let target_world_px = 200.0f32;
-                    let mut world_cursor_px = 0.0f32;
-                    let mut history_px = [0.0f32; 700];
-                    let mut cum_counts = [0i32; 700];
-                    let mut max_overshoot = 0.0f32;
-                    let mut t50 = None;
-                    let mut t90 = None;
-                    for ms in 0..550usize {
-                        history_px[ms] = world_cursor_px;
-                        if ms >= latency && (ms - latency) % 33 == 0 {
-                            let cap_ms = ms - latency;
-                            let raw_err = target_world_px - history_px[cap_ms];
-                            let sent_since_cap = cum_counts[ms] - cum_counts[cap_ms];
-                            let pending_px: f64 = if sub_pending {
-                                session
-                                    .samples
-                                    .iter()
-                                    .map(|s| {
-                                        s.displacement.x
-                                            * COMMON_RADIANS_PER_COUNT
-                                            * focal_px_from_hfov(2560, 83.0)
-                                    })
-                                    .sum()
-                            } else {
-                                0.0
-                            };
-                            let err = raw_err - (sent_since_cap as f32 / cpp) - pending_px as f32;
-                            let st = session.ctrl.state().unwrap();
-                            let rec = if use_latest {
-                                st.relative_origin_latest_us
-                            } else {
-                                session
-                                    .tick_us
-                                    .clamp(st.relative_origin_earliest_us, st.relative_origin_latest_us)
-                            };
-                            let rec = rec
-                                .max(session.last_receipt_us + 1)
-                                .min(st.relative_origin_latest_us);
-                            let cap = (session.last_capture_us + 1).min(rec);
-                            let ang = pixels_to_common_counts(Point::new(err, 0.0), 2560, 83.0);
-                            if session.ctrl.relative(ang, cap, rec).is_ok() {
-                                session.had_target = true;
-                                session.last_receipt_us = rec;
-                                session.last_capture_us = cap;
-                            }
-                        }
-                        let (dx, _) = session.step_1ms().unwrap();
-                        let prev = cum_counts[ms];
-                        if ms + 1 < cum_counts.len() {
-                            cum_counts[ms + 1] = prev + dx;
-                        }
-                        world_cursor_px += dx as f32 / cpp;
-                        if t50.is_none() && world_cursor_px >= target_world_px * 0.5 {
-                            t50 = Some(ms.saturating_sub(latency));
-                        }
-                        if t90.is_none() && world_cursor_px >= target_world_px * 0.9 {
-                            t90 = Some(ms.saturating_sub(latency));
-                        }
-                        max_overshoot = max_overshoot.max(world_cursor_px - target_world_px);
-                    }
-                    eprintln!(
-                        "commit={commit_ms:2}ms lat={latency:3}ms {label:13} -> t50={t50:?} t90={t90:?} final={world_cursor_px:.1} over={max_overshoot:.1}"
-                    );
-                }
-            }
-        }
-    }
 }

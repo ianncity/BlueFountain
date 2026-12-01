@@ -194,30 +194,32 @@ fn main() {
         }
 
         let wait_ms = ((frame_period.as_millis() as u32) / 2).clamp(2, 16);
-        match capturer.capture_center(wait_ms, &mut rgb_buf) {
-            Ok(CaptureStatus::Updated) => {}
+        let sampled_at = match capturer.capture_center(wait_ms, &mut rgb_buf) {
+            Ok(CaptureStatus::Updated(time)) => time,
             Ok(CaptureStatus::Unchanged) => {
                 if seq == 0 || last_send.elapsed() < Duration::from_millis(100) {
                     continue;
                 }
+                // The unchanged image also describes the current desktop.
+                Instant::now()
             }
             Err(e) => {
                 log::line(format_args!("Display reset ({e}); recovering..."));
                 sleep_interruptible(Duration::from_millis(250));
                 continue;
             }
-        }
+        };
 
         seq = seq.wrapping_add(1);
         let (full_width, full_height) = capturer.full_dimensions();
         let meta = FrameMeta {
             seq,
-            timestamp_us: epoch.elapsed().as_micros() as u64,
+            timestamp_us: sampled_at.saturating_duration_since(epoch).as_micros() as u64,
             full_width,
             full_height,
             side: cfg.side as u16,
         };
-        if let Err(e) = sender.send_frame(meta, &rgb_buf, cfg.quality) {
+        if let Err(e) = sender.send_frame(meta, &rgb_buf, cfg.quality, sampled_at) {
             log::line(format_args!("Network send error: {e}"));
         } else {
             last_send = Instant::now();

@@ -1,5 +1,7 @@
 //! RAM-only display frame source cropping the centered square region on GPU.
 
+use std::time::{Duration, Instant};
+
 use windows::Win32::Foundation::HMODULE;
 use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_UNKNOWN;
 use windows::Win32::Graphics::Direct3D11::{
@@ -18,12 +20,13 @@ use windows::Win32::Graphics::Dxgi::{
     DXGI_ERROR_SESSION_DISCONNECTED, DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO,
     IDXGIAdapter, IDXGIFactory1, IDXGIOutput1, IDXGIOutput5, IDXGIOutputDuplication, IDXGIResource,
 };
+use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
 use windows::core::{HRESULT, Interface};
 
 /// Outcome of a single non-blocking duplication poll.
 pub enum CaptureStatus {
     /// New centered RGB frame written into the caller buffer.
-    Updated,
+    Updated(Instant),
     /// Timeout reached with no desktop update; previous buffer remains valid.
     Unchanged,
 }
@@ -43,6 +46,7 @@ struct Session {
     full_width: u32,
     full_height: u32,
     has_surface: bool,
+    qpc_frequency: u64,
     device: ID3D11Device,
 }
 
@@ -170,6 +174,9 @@ impl Session {
 
             let staging_fmt = DXGI_FORMAT_B8G8R8A8_UNORM;
             let staging = create_staging(&device, side, staging_fmt)?;
+            let mut frequency = 0;
+            QueryPerformanceFrequency(&mut frequency)
+                .map_err(|e| format!("display clock: {e}"))?;
 
             Ok(Self {
                 context,
@@ -179,6 +186,7 @@ impl Session {
                 full_width,
                 full_height,
                 has_surface: false,
+                qpc_frequency: frequency as u64,
                 device,
             })
         }
@@ -217,6 +225,16 @@ impl Session {
 
         let Some(res) = resource else {
             return Ok(CaptureStatus::Unchanged);
+        };
+        let acquired_at = Instant::now();
+        let sampled_at = if info.LastPresentTime != 0 {
+            let mut counter = 0;
+            unsafe { QueryPerformanceCounter(&mut counter) }
+                .map_err(|e| CaptureErr::Fatal(format!("display clock: {e}")))?;
+            acquired_at - presentation_age(counter, info.LastPresentTime, self.qpc_frequency)
+        } else {
+            // Some surface updates have no presentation timestamp.
+            acquired_at
         };
         let src_tex: ID3D11Texture2D = res
             .cast()
@@ -287,7 +305,24 @@ impl Session {
         }
 
         self.has_surface = true;
-        Ok(CaptureStatus::Updated)
+        Ok(CaptureStatus::Updated(sampled_at))
+    }
+}
+
+fn presentation_age(counter: i64, present: i64, frequency: u64) -> Duration {
+    let ticks = counter.saturating_sub(present).max(0) as u128;
+    let nanos = ticks * 1_000_000_000 / u128::from(frequency);
+    Duration::from_nanos(nanos.min(u128::from(u64::MAX)) as u64)
+}
+
+#[cfg(test)]
+mod clock_tests {
+    use super::*;
+
+    #[test]
+    fn converts_present_counter_to_age_without_using_system_time() {
+        assert_eq!(presentation_age(6_150_000, 6_000_000, 10_000_000), Duration::from_millis(15));
+        assert_eq!(presentation_age(100, 101, 10_000_000), Duration::ZERO);
     }
 }
 

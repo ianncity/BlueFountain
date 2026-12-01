@@ -11,7 +11,7 @@ use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 use crate::classify::{BodyCandidate, FrameDetections};
-use crate::config::{CurveConfig, DetectionConfig, MemoryConfig};
+use crate::config::{DetectionConfig, MemoryConfig};
 use crate::types::{Point, Rect};
 
 const COARSE_SIDE: usize = 46; // 736 / 16 -> fast wide pan search (+/- 224 px)
@@ -24,7 +24,6 @@ pub struct AimOutput {
     /// Capture-space pixel offset from screen center `(side/2, side/2)` after velocity lead.
     pub error_px: Point,
     /// Smoothed world target velocity in capture pixels/sec (validated by unit tests).
-    #[cfg_attr(not(test), allow(dead_code))]
     pub vel_px_s: Point,
     /// Active track ID.
     pub track_id: u64,
@@ -44,6 +43,7 @@ enum StartPart {
 struct TrackObs {
     ts_us: u64,
     bounds: Rect,
+    cumulative_pan: Point,
 }
 
 /// 2D One-Euro adaptive low-pass filter eliminating +/-2-5px YOLO quantization flicker
@@ -55,6 +55,7 @@ struct OneEuroFilter {
     y: f32,
     dx: f32,
     dy: f32,
+    last_raw: Point,
 }
 
 impl OneEuroFilter {
@@ -62,6 +63,8 @@ impl OneEuroFilter {
         if self.initialized {
             self.x += pan_x;
             self.y += pan_y;
+            self.last_raw.x += pan_x;
+            self.last_raw.y += pan_y;
         }
     }
 
@@ -78,19 +81,21 @@ impl OneEuroFilter {
             self.y = raw.y;
             self.dx = 0.0;
             self.dy = 0.0;
+            self.last_raw = raw;
             return raw;
         }
 
         const TWO_PI: f32 = std::f32::consts::TAU;
         let alpha_d = smoothing_alpha(dt_s, 10.0, TWO_PI);
-        let raw_dx = (raw.x - self.x) / dt_s;
-        let raw_dy = (raw.y - self.y) / dt_s;
+        let raw_dx = (raw.x - self.last_raw.x) / dt_s;
+        let raw_dy = (raw.y - self.last_raw.y) / dt_s;
+        self.last_raw = raw;
         self.dx += alpha_d * (raw_dx - self.dx);
         self.dy += alpha_d * (raw_dy - self.dy);
 
         let speed = (self.dx * self.dx + self.dy * self.dy).sqrt();
         // Low cutoff when stationary (suppresses +/-3px box flicker), opens quickly on motion.
-        let cutoff = 6.5 + 0.08 * speed;
+        let cutoff = 4.0 + 0.04 * speed;
         let alpha = smoothing_alpha(dt_s, cutoff, TWO_PI);
         self.x += alpha * (raw.x - self.x);
         self.y += alpha * (raw.y - self.y);
@@ -138,7 +143,6 @@ impl Tracklet {
     fn reset_part_ramp(&mut self) {
         self.step_started_us = None;
         self.committed_to_head = false;
-        self.aim_filter.reset();
     }
 
     fn closest_leg(&self, reference: Point) -> Option<Rect> {
@@ -213,7 +217,6 @@ pub struct TemporalMemory {
     side: f32,
     mem_cfg: MemoryConfig,
     det_cfg: DetectionConfig,
-    curve_cfg: CurveConfig,
     tracks: Vec<Tracklet>,
     next_id: u64,
     frame_idx: u64,
@@ -228,6 +231,7 @@ pub struct TemporalMemory {
     has_prev_grid: bool,
     prev_ts_us: u64,
     last_wall_at: Option<Instant>,
+    cumulative_pan: Point,
     cpp_x: f32,
     cpp_y: f32,
 }
@@ -237,7 +241,6 @@ impl TemporalMemory {
         side: u32,
         mem_cfg: MemoryConfig,
         det_cfg: DetectionConfig,
-        curve_cfg: CurveConfig,
     ) -> Self {
         let [cpp_x, cpp_y] = mem_cfg
             .fixed_counts_per_px
@@ -246,7 +249,6 @@ impl TemporalMemory {
             side: side as f32,
             mem_cfg,
             det_cfg,
-            curve_cfg,
             tracks: Vec::with_capacity(TRACK_CAP),
             next_id: 1,
             frame_idx: 0,
@@ -261,6 +263,7 @@ impl TemporalMemory {
             has_prev_grid: false,
             prev_ts_us: 0,
             last_wall_at: None,
+            cumulative_pan: Point::default(),
             cpp_x,
             cpp_y,
         }
@@ -273,6 +276,7 @@ impl TemporalMemory {
     pub fn reset_on_gate_release(&mut self) {
         for tr in &mut self.tracks {
             tr.reset_part_ramp();
+            tr.aim_filter.reset();
             tr.was_crosshair_primary = false;
         }
         self.active_id = None;
@@ -302,6 +306,7 @@ impl TemporalMemory {
             self.active_id = None;
             self.kill_pulse = KillPulseTracker::default();
             self.has_prev_grid = false;
+            self.cumulative_pan = Point::default();
         }
         self.last_wall_at = Some(now_wall);
 
@@ -353,16 +358,27 @@ impl TemporalMemory {
         } else {
             Point::default()
         };
-        let manual_mag = (manual_aim.x * manual_aim.x + manual_aim.y * manual_aim.y).sqrt();
+        let manual_mag = manual_aim.dist(Point::default());
+        let calibration_margin = 16.0 + 0.60 * expected_pan.dist(Point::default());
 
         // 2. Freeze adaptive calibration while firing (recoil shake) or during large manual flicks.
         if self.mem_cfg.fixed_counts_per_px.is_none()
             && pan_confident
             && !is_firing
-            && manual_mag < 16.0
+            && manual_mag < calibration_margin
         {
             self.adapt_counts_per_pixel(sent_counts_since_last, (pan_x, pan_y));
         }
+
+        // Use the measured background motion when it is reliable. The counts
+        // already sent provide a camera estimate across textureless frames.
+        let (pan_x, pan_y) = if pan_confident {
+            (pan_x, pan_y)
+        } else {
+            (expected_pan.x, expected_pan.y)
+        };
+        self.cumulative_pan.x += pan_x;
+        self.cumulative_pan.y += pan_y;
 
         // 3. Reap expired tracklets cleanly so RAM stays bounded indefinitely.
         let expire = self.mem_cfg.miss_expire_frames as u64;
@@ -374,7 +390,7 @@ impl TemporalMemory {
             tr.bounds.x += pan_x + tr.vel.x * dt_s;
             tr.bounds.y += pan_y + tr.vel.y * dt_s;
             tr.aim_filter.shift(pan_x, pan_y);
-            if frame_idx > tr.last_seen_frame {
+            if frame_idx > tr.last_seen_frame + 1 {
                 tr.vel.x *= 0.80;
                 tr.vel.y *= 0.80;
             }
@@ -407,10 +423,12 @@ impl TemporalMemory {
                 } else {
                     dt_s
                 };
-                let prev_c = prev.bounds.center();
-                let new_c = body.bounds.center();
-                let dx_world = (new_c.x - prev_c.x) - pan_x;
-                let dy_world = (new_c.y - prev_c.y) - pan_y;
+                let (prev_c, new_c) = tr.head.zip(body.head)
+                    .or_else(|| tr.torso.zip(body.torso))
+                    .map(|(old, new)| (old.center(), new.center()))
+                    .unwrap_or_else(|| (prev.bounds.center(), body.bounds.center()));
+                let dx_world = new_c.x - prev_c.x - (self.cumulative_pan.x - prev.cumulative_pan.x);
+                let dy_world = new_c.y - prev_c.y - (self.cumulative_pan.y - prev.cumulative_pan.y);
                 Point::new(
                     (dx_world / obs_dt).clamp(-900.0, 900.0),
                     (dy_world / obs_dt).clamp(-900.0, 900.0),
@@ -419,19 +437,8 @@ impl TemporalMemory {
                 Point::default()
             };
 
-            // Dampen velocity immediately on rapid counter-strafe reversals to avoid prediction overshoot.
-            if world_vel.x * tr.vel.x < -3000.0 {
-                tr.vel.x = world_vel.x * 0.35;
-            } else {
-                let alpha = 0.35f32;
-                tr.vel.x = tr.vel.x * (1.0 - alpha) + world_vel.x * alpha;
-            }
-            if world_vel.y * tr.vel.y < -3000.0 {
-                tr.vel.y = world_vel.y * 0.35;
-            } else {
-                let alpha = 0.35f32;
-                tr.vel.y = tr.vel.y * (1.0 - alpha) + world_vel.y * alpha;
-            }
+            tr.vel.x = update_velocity(tr.vel.x, world_vel.x);
+            tr.vel.y = update_velocity(tr.vel.y, world_vel.y);
             tr.bounds = body.bounds;
             tr.head = body.head;
             tr.torso = body.torso;
@@ -444,8 +451,9 @@ impl TemporalMemory {
             }
             tr.last_seen_frame = frame_idx;
 
-            let speed = (tr.vel.x * tr.vel.x + tr.vel.y * tr.vel.y).sqrt();
-            if speed > 95.0 {
+            let moving = world_vel.dist(Point::default()) > 95.0
+                && world_vel.x * tr.vel.x + world_vel.y * tr.vel.y > 0.0;
+            if moving {
                 tr.active_motion_streak = tr.active_motion_streak.saturating_add(1);
             } else {
                 tr.active_motion_streak = 0;
@@ -457,6 +465,7 @@ impl TemporalMemory {
             tr.history.push_back(TrackObs {
                 ts_us: capture_ts_us,
                 bounds: body.bounds,
+                cumulative_pan: self.cumulative_pan,
             });
         }
 
@@ -481,6 +490,7 @@ impl TemporalMemory {
             history.push_back(TrackObs {
                 ts_us: capture_ts_us,
                 bounds: body.bounds,
+                cumulative_pan: self.cumulative_pan,
             });
 
             self.tracks.push(Tracklet {
@@ -661,6 +671,7 @@ impl TemporalMemory {
             for (i, tr) in self.tracks.iter_mut().enumerate() {
                 if i != idx {
                     tr.reset_part_ramp();
+                    tr.aim_filter.reset();
                 }
                 tr.was_crosshair_primary = i == idx;
             }
@@ -679,14 +690,10 @@ impl TemporalMemory {
         };
 
         let tr = &self.tracks[idx];
-        let lead_s = self.curve_cfg.lead_ms * 0.001;
-        let lead_x = (tr.vel.x * lead_s).clamp(-self.curve_cfg.max_lead_px, self.curve_cfg.max_lead_px);
-        let lead_y = (tr.vel.y * lead_s).clamp(-self.curve_cfg.max_lead_px, self.curve_cfg.max_lead_px);
-
         Some(AimOutput {
             error_px: Point::new(
-                (aim_point.x + lead_x) - centre.x,
-                (aim_point.y + lead_y) - centre.y,
+                aim_point.x - centre.x,
+                aim_point.y - centre.y,
             ),
             vel_px_s: tr.vel,
             track_id: tr.id,
@@ -699,16 +706,25 @@ impl TemporalMemory {
         if sent.0.abs() >= 14 && pan.0.abs() >= 6.0 && (sent.0 as f32) * pan.0 < 0.0 {
             let ratio = (sent.0 as f32).abs() / pan.0.abs();
             if ratio >= self.cpp_x * 0.35 && ratio <= self.cpp_x * 2.8 && (0.20..=8.0).contains(&ratio) {
-                self.cpp_x = self.cpp_x * 0.96 + ratio * 0.04;
+                self.cpp_x = self.cpp_x * 0.88 + ratio * 0.12;
             }
         }
         if sent.1.abs() >= 14 && pan.1.abs() >= 6.0 && (sent.1 as f32) * pan.1 < 0.0 {
             let ratio = (sent.1 as f32).abs() / pan.1.abs();
             if ratio >= self.cpp_y * 0.35 && ratio <= self.cpp_y * 2.8 && (0.20..=8.0).contains(&ratio) {
-                self.cpp_y = self.cpp_y * 0.96 + ratio * 0.04;
+                self.cpp_y = self.cpp_y * 0.88 + ratio * 0.12;
             }
         }
     }
+}
+
+fn update_velocity(previous: f32, measured: f32) -> f32 {
+    // A detection interval can straddle a reversal and report a near-zero velocity.
+    // Drop the old lead as soon as measured movement materially slows.
+    let decelerating = previous.abs() > 90.0
+        && previous * measured < 0.35 * previous * previous;
+    let weight = if decelerating { 0.80 } else { 0.35 };
+    previous + weight * (measured - previous)
 }
 
 /// Deterministic natural variation (~155-195 ms when `base_ms == 175`) per track ID
@@ -1163,7 +1179,6 @@ mod tests {
             736,
             MemoryConfig::default(),
             DetectionConfig::default(),
-            CurveConfig::default(),
         );
 
         let enemy_b = body_at(348.0, 328.0, true);
@@ -1220,7 +1235,6 @@ mod tests {
             736,
             MemoryConfig::default(),
             DetectionConfig::default(),
-            CurveConfig::default(),
         );
 
         let enemy_b = body_at(348.0, 328.0, true);
@@ -1265,7 +1279,6 @@ mod tests {
             736,
             MemoryConfig::default(),
             DetectionConfig::default(),
-            CurveConfig::default(),
         );
         let b = body_at(348.0, 328.0, true);
         let e = body_at(440.0, 328.0, true);
@@ -1322,7 +1335,6 @@ mod tests {
             736,
             MemoryConfig::default(),
             DetectionConfig::default(),
-            CurveConfig::default(),
         );
         // Put legs right at center (368, 368), torso at y=318, head at y=275
         let enemy = BodyCandidate {
@@ -1379,7 +1391,6 @@ mod tests {
             736,
             MemoryConfig::default(),
             DetectionConfig::default(),
-            CurveConfig::default(),
         );
         // One person with 2 separated legs (left leg x=320, right leg x=390 -> closer to 368 is 406)
         let legs_only = BodyCandidate {
@@ -1424,7 +1435,6 @@ mod tests {
             736,
             MemoryConfig::default(),
             DetectionConfig::default(),
-            CurveConfig::default(),
         );
         let left = body_at(290.0, 328.0, true);  // cx = 310 (58px left of center)
         let right = body_at(430.0, 328.0, true); // cx = 450 (82px right of center)
@@ -1464,7 +1474,6 @@ mod tests {
             736,
             MemoryConfig::default(),
             DetectionConfig::default(),
-            CurveConfig::default(),
         );
         // Center is (368, 368). Distance 335 px -> OUTSIDE 320px circle
         let far = body_at(703.0 - 20.0, 328.0, true); // center = (703, 373) -> dist ≈ 335px
@@ -1504,15 +1513,39 @@ mod tests {
     }
 
     #[test]
+    fn calibration_moves_toward_measured_mouse_gain() {
+        let mut mem = TemporalMemory::new(736, MemoryConfig::default(), DetectionConfig::default());
+        let empty = FrameDetections::default();
+        for frame in 0..=14 {
+            let rgb = make_shifted_block_rgb(736, -16 * frame);
+            let counts = if frame == 0 { (0, 0) } else { (40, 0) };
+            mem.update(&rgb, 736, 1 + frame as u64 * 33_000, 2560, 1440, counts, false, &empty);
+        }
+        let gain = mem.counts_per_px();
+        assert!((2.1..2.7).contains(&gain.x), "expected gain near 40 / 16, got {gain:?}");
+        assert_eq!(gain.y, MemoryConfig::default().init_counts_per_px);
+    }
+
+    #[test]
+    fn camera_motion_across_a_missed_detection_does_not_become_target_velocity() {
+        let calibration = MemoryConfig { fixed_counts_per_px: Some([2.0; 2]), ..MemoryConfig::default() };
+        let mut memory = TemporalMemory::new(736, calibration, DetectionConfig::default());
+        let first = FrameDetections { bodies: vec![body_at(350.0, 350.0, true)], ..Default::default() };
+        let empty = FrameDetections::default();
+        let after_pan = FrameDetections { bodies: vec![body_at(326.0, 350.0, true)], ..Default::default() };
+        let initial = memory.update(&[], 736, 1, 2560, 1440, (0, 0), false, &first).unwrap();
+        assert!(memory.update(&[], 736, 33_001, 2560, 1440, (24, 0), false, &empty).is_none());
+        let aim = memory.update(&[], 736, 66_001, 2560, 1440, (24, 0), false, &after_pan).unwrap();
+        assert_eq!(aim.track_id, initial.track_id);
+        assert!(aim.vel_px_s.x.abs() < 1.0, "stationary target velocity was {:?}", aim.vel_px_s);
+    }
+
+    #[test]
     fn one_euro_filters_box_flicker_reversal_dampens_and_firing_protects_scale() {
         let mut mem = TemporalMemory::new(
             736,
             MemoryConfig::default(),
             DetectionConfig::default(),
-            CurveConfig {
-                lead_ms: 0.0,
-                ..CurveConfig::default()
-            },
         );
 
         // 1. OneEuroFilter attenuates +/- 4px YOLO box quantization flicker around target center.
@@ -1537,7 +1570,6 @@ mod tests {
             736,
             MemoryConfig::default(),
             DetectionConfig::default(),
-            CurveConfig::default(),
         );
         for step in 0..6 {
             let d = FrameDetections {
@@ -1589,7 +1621,6 @@ mod tests {
             736,
             MemoryConfig::default(),
             DetectionConfig::default(),
-            CurveConfig::default(),
         );
         let init_cpp = mem_fire.counts_per_px();
         let bg0 = make_shifted_block_rgb(736, 0);
@@ -1657,7 +1688,6 @@ mod tests {
             736,
             MemoryConfig::default(),
             DetectionConfig::default(),
-            CurveConfig::default(),
         );
         mem_cpp.update(
             &bg0,
@@ -1736,7 +1766,6 @@ mod tests {
             736,
             MemoryConfig::default(),
             DetectionConfig::default(),
-            CurveConfig::default(),
         );
         let out1 = mem
             .update(
