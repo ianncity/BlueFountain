@@ -912,6 +912,93 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "replays recorded frames in real time to measure the host's PC2 latency"]
+    fn realtime_30hz_replay_measures_vision_and_first_motion() {
+        use crate::LatestFrameMailbox;
+        use crate::classify::Detector;
+        use crate::config::Config;
+        use crate::curve::{CurveSession, ObservationTarget};
+        use crate::grade::GradeWorkspace;
+        use crate::memory::TemporalMemory;
+        use std::{path::Path, thread};
+
+        const SIDE: usize = 736;
+        const FRAMES: u64 = 60;
+        const FRAME_PERIOD: Duration = Duration::from_micros(33_333);
+        let cfg = Config::default();
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        crate::ensure_abcurves_dll_env(&cfg, Some(&root.join("pc2.toml")));
+        let mut detector = Detector::open(&root.join("model/detector_640.onnx"), SIDE,
+            &cfg.detection, &cfg.conditioning).unwrap();
+        assert_eq!(detector.model_side(), 640);
+        let model = CurveSession::load_model(cfg.curve.commitment_ms, None).unwrap();
+        let mut planner = CurveSession::create_planner(&model, 7).unwrap();
+        let mut curve = CurveSession::new(&mut planner, cfg.curve.clone()).unwrap();
+        let mut memory = TemporalMemory::new(SIDE as u32, cfg.memory.clone(), cfg.detection.clone());
+        let mut grade = GradeWorkspace::new(SIDE);
+        let mailbox = LatestFrameMailbox::new(SIDE * SIDE * 3);
+        let fixtures = [
+            include_bytes!("../tests/fixtures/player.jpg").as_slice(),
+            include_bytes!("../tests/fixtures/small-head.jpg").as_slice(),
+        ];
+        let mut timings = Vec::new();
+        let mut initial_motion = None;
+
+        thread::scope(|scope| {
+            let producer = scope.spawn(|| {
+                let mut decoded = vec![0; SIDE * SIDE * 3];
+                let start = Instant::now();
+                for seq in 1..=FRAMES {
+                    let due = start + FRAME_PERIOD * (seq - 1) as u32;
+                    thread::sleep(due.saturating_duration_since(Instant::now()));
+                    let sampled_at = Instant::now();
+                    let fixture = fixtures[(seq as usize - 1) % fixtures.len()];
+                    assert!(decode_jpeg_into(fixture, SIDE as u16, &mut decoded));
+                    mailbox.publish_swap(&mut decoded, ReceivedMeta {
+                        seq, receipt_at: Some(sampled_at), side: SIDE as u16,
+                        sender_ts_us: FRAME_PERIOD.as_micros() as u64 * seq,
+                        full_width: 2560, full_height: 1440, ..ReceivedMeta::default()
+                    });
+                }
+            });
+            let mut frame = vec![0; SIDE * SIDE * 3];
+            let mut last_seq = 0;
+            while let Some(meta) = mailbox.take_swap(&mut frame, Duration::from_millis(500)) {
+                assert!(meta.seq > last_seq);
+                last_seq = meta.seq;
+                let sampled_at = meta.estimated_sample_time();
+                detector.prepare_conditioned(&frame, SIDE, &cfg.conditioning, &mut grade).unwrap();
+                let detections = detector.run_prepared().unwrap();
+                let aim = memory.update(&frame, SIDE, meta.sender_ts_us, meta.full_width,
+                    meta.full_height, (0, 0), false, &detections).expect("recorded player should remain trackable");
+                timings.push(sampled_at.elapsed());
+                if initial_motion.is_none() {
+                    curve.observe_frame(ObservationTarget::from(aim), (0, 0), sampled_at.elapsed().as_micros() as i64).unwrap();
+                    if curve.step_1ms().unwrap() != (0, 0) {
+                        initial_motion = Some(sampled_at.elapsed());
+                    }
+                }
+                if meta.seq == FRAMES {
+                    break;
+                }
+            }
+            producer.join().unwrap();
+            assert_eq!(last_seq, FRAMES);
+        });
+
+        let first_motion = initial_motion.expect("a target should produce a nonzero ABCurves report");
+        timings.sort_unstable();
+        let p95 = timings[(timings.len() * 95).div_ceil(100) - 1];
+        eprintln!("{} processed {}/{FRAMES} frames, capture-to-vision p95 {:.2} ms, first motion {:.2} ms",
+            detector.probe_note(), timings.len(), p95.as_secs_f64() * 1000.0, first_motion.as_secs_f64() * 1000.0);
+        if std::env::var_os("PC2_REPLAY_ENFORCE_BUDGET").is_some() {
+            assert_eq!(timings.len() as u64, FRAMES, "30 Hz input lost frames");
+            assert!(p95 <= Duration::from_millis(50), "vision p95 was {p95:?}");
+            assert!(first_motion <= Duration::from_millis(50), "first motion was {first_motion:?}");
+        }
+    }
+
+    #[test]
     fn xor_fec_recovers_dropped_last_chunk_without_retransmit() {
         let side = 64u32;
         let raw_len = (side * side * 3) as usize;
