@@ -9,11 +9,12 @@ use abcurves_native::{
 };
 
 use crate::config::CurveConfig;
+use crate::memory::AimOutput;
 use crate::types::Point;
 
 const PI_F64: f64 = std::f64::consts::PI;
 const STATIONARY_SPEED_PX_S: f32 = 45.0;
-const MAX_PREDICTION_MS: f32 = 160.0;
+const MAX_PREDICTION_MS: f32 = 220.0;
 
 /// Target payload fed from vision thread to `CurveSession`.
 #[derive(Clone, Copy, Debug)]
@@ -25,6 +26,18 @@ pub struct ObservationTarget {
     pub firing_drift_px_s: f32,
 }
 
+impl From<AimOutput> for ObservationTarget {
+    fn from(aim: AimOutput) -> Self {
+        Self {
+            error_px: aim.error_px,
+            counts_per_px: aim.counts_per_px,
+            full_width: aim.full_width,
+            velocity_px_s: aim.vel_px_s,
+            firing_drift_px_s: aim.firing_drift_px_s,
+        }
+    }
+}
+
 /// Stateful per-session trajectory generator backed purely by `abcurves.dll` (`Planner` + `SegmentController`).
 pub struct CurveSession<'a> {
     ctrl: SegmentController<'a>,
@@ -32,9 +45,10 @@ pub struct CurveSession<'a> {
     samples: VecDeque<Sample>,
     tick_us: i64,
     last_observation: Option<(i64, Vec2)>,
+    previous_capture_us: Option<i64>,
     started: bool,
-    available: bool,
     on_target: bool,
+    recoil_in_plan: bool,
     static_bias: Vec2,
     rem_x: f64,
     rem_y: f64,
@@ -124,9 +138,10 @@ impl<'a> CurveSession<'a> {
             samples: VecDeque::with_capacity(64),
             tick_us: 0,
             last_observation: None,
+            previous_capture_us: None,
             started: false,
-            available: false,
             on_target: false,
+            recoil_in_plan: false,
             static_bias: Vec2::default(),
             rem_x: 0.0,
             rem_y: 0.0,
@@ -143,29 +158,25 @@ impl<'a> CurveSession<'a> {
         self.samples.clear();
         self.tick_us = 0;
         self.last_observation = None;
+        self.previous_capture_us = None;
         self.started = false;
-        self.available = false;
         self.on_target = false;
+        self.recoil_in_plan = false;
         self.static_bias = Vec2::default();
         self.rem_x = 0.0;
         self.rem_y = 0.0;
     }
 
-    pub fn unavailable(&mut self) -> Result<(), String> {
-        self.on_target = false;
-        self.static_bias = Vec2::default();
-        self.submit_unavailable(self.tick_us)
+    pub fn unavailable(&mut self) {
+        self.reset();
     }
 
-    fn submit_unavailable(&mut self, capture_us: i64) -> Result<(), String> {
-        if self.available {
-            self.ctrl
-                .unavailable(capture_us, self.tick_us, false)
-                .map_err(|e| format!("unavailable: {e}"))?;
-            self.available = false;
-            self.last_observation = None;
+    pub fn stop_recoil(&mut self) -> bool {
+        if self.recoil_in_plan {
+            self.reset();
+            return true;
         }
-        Ok(())
+        false
     }
 
     #[cfg(test)]
@@ -190,11 +201,17 @@ impl<'a> CurveSession<'a> {
             x: common_to_px * f64::from(target.counts_per_px.x),
             y: common_to_px * f64::from(target.counts_per_px.y),
         };
-        let capture_us = self.tick_us.saturating_sub(frame_age_us).max(0);
+        let capture_timestamp_us = self.tick_us.saturating_sub(frame_age_us);
+        let capture_us = capture_timestamp_us.max(0);
+        // Sparse observations must lead across a longer gap between replans.
+        let low_rate_allowance_ms = self.previous_capture_us.replace(capture_timestamp_us)
+            .map_or(0.0, |previous| {
+                ((capture_timestamp_us - previous) as f32 * 0.001 - 35.0).clamp(0.0, 65.0)
+            });
         let velocity = target.velocity_px_s;
         let stationary = velocity.x * velocity.x + velocity.y * velocity.y
             < STATIONARY_SPEED_PX_S * STATIONARY_SPEED_PX_S;
-        let horizon_s = (frame_age_us as f32 * 0.001 + self.cfg.lead_ms)
+        let horizon_s = (frame_age_us as f32 * 0.001 + self.cfg.lead_ms + low_rate_allowance_ms)
             .min(MAX_PREDICTION_MS) * 0.001;
         let mut px = target.error_px;
         if !stationary {
@@ -215,16 +232,28 @@ impl<'a> CurveSession<'a> {
         } else {
             self.cfg.deadband_enter_px
         };
-        self.on_target = stationary
+        let on_target = stationary
             && firing_drift.abs() < 1.0
             && radius_px <= f64::from(threshold);
-        if self.on_target {
+        if on_target && !self.on_target && self.started {
+            // The native planner has already committed through the end of the
+            // buffered segment. Cancel those reports and resume at its boundary.
+            if let Some(last) = self.samples.back() {
+                self.tick_us = last.timestamp_us;
+            }
+            self.samples.clear();
+            self.last_observation = None;
             self.static_bias = Vec2::default();
-            return self.submit_unavailable(capture_us);
+            self.rem_x = 0.0;
+            self.rem_y = 0.0;
+            self.ctrl.clear_pending_observations().map_err(|e| format!("pause: {e}"))?;
+            self.ctrl.unavailable(self.tick_us, self.tick_us, true).map_err(|e| format!("pause: {e}"))?;
+        }
+        self.on_target = on_target;
+        if on_target {
+            return Ok(());
         }
 
-        // Correct small residuals through the learned planner. A bounded bias
-        // helps it finish a static movement without chasing frame-by-frame noise.
         if stationary && firing_drift.abs() < 1.0 && radius_px < 16.0 {
             let limit = 6.0 / common_to_px;
             self.static_bias.x = (0.88 * self.static_bias.x + 0.24 * error.x).clamp(-limit, limit);
@@ -244,14 +273,14 @@ impl<'a> CurveSession<'a> {
             .relative(error, capture_us, self.tick_us)
             .map_err(|e| format!("relative({error:?} @ {capture_us}/{}) failed: {e}", self.tick_us))?;
         self.started = true;
-        self.available = true;
+        self.recoil_in_plan |= firing_drift != 0.0;
         self.last_observation = Some((capture_us, error));
         Ok(())
     }
 
     /// Consumes one native 1 ms sample and preserves fractional device counts.
     pub fn step_1ms(&mut self) -> Result<(i32, i32), String> {
-        if !self.started {
+        if !self.started || self.on_target {
             return Ok((0, 0));
         }
         if self.samples.is_empty() {
@@ -326,6 +355,36 @@ mod tests {
 
     #[test]
     #[ignore = "loads bundled abcurves library"]
+    fn centered_frame_cancels_unemitted_samples_and_can_resume() {
+        prepare_test_abcurves_lib();
+        let cfg = CurveConfig::default();
+        let model = CurveSession::load_model(cfg.commitment_ms, None).unwrap();
+        let mut planner = CurveSession::create_planner(&model, 7).unwrap();
+        let mut curve = CurveSession::new(&mut planner, cfg).unwrap();
+        let target = ObservationTarget {
+            error_px: Point::new(195.0, -55.0),
+            counts_per_px: Point::new(2.4, 2.4),
+            full_width: 2560,
+            velocity_px_s: Point::default(),
+            firing_drift_px_s: 0.0,
+        };
+        curve.observe(target, (0, 0)).unwrap();
+        for _ in 0..93 {
+            curve.step_1ms().unwrap();
+        }
+        assert!(curve.samples.iter().any(|s| s.displacement.x != 0.0));
+        curve.observe(ObservationTarget { error_px: Point::default(), ..target }, (0, 0)).unwrap();
+        for _ in 0..32 {
+            assert_eq!(curve.step_1ms().unwrap(), (0, 0));
+        }
+        curve.observe(target, (0, 0)).unwrap();
+        assert!((0..160).any(|_| curve.step_1ms().unwrap().0 > 0));
+        curve.unavailable();
+        assert!((0..32).all(|_| curve.step_1ms().unwrap() == (0, 0)));
+    }
+
+    #[test]
+    #[ignore = "loads bundled abcurves library"]
     fn firing_drift_moves_toward_the_predicted_vertical_target() {
         prepare_test_abcurves_lib();
         let cfg = CurveConfig::default();
@@ -364,6 +423,20 @@ mod tests {
         let corrected = run(160.0);
         eprintln!("mean firing error: {uncorrected:.1}px -> {corrected:.1}px");
         assert!(corrected < uncorrected);
+
+        let mut planner = CurveSession::create_planner(&model, 7).unwrap();
+        let mut curve = CurveSession::new(&mut planner, cfg).unwrap();
+        curve.observe_frame(ObservationTarget {
+            error_px: Point::default(),
+            counts_per_px: Point::new(2.0, 2.0),
+            full_width: 2560,
+            velocity_px_s: Point::default(),
+            firing_drift_px_s: 160.0,
+        }, (0, 0), 55_000).unwrap();
+        assert!((0..240).any(|_| curve.step_1ms().unwrap().1 > 0));
+        assert!(curve.stop_recoil());
+        assert!(!curve.stop_recoil());
+        assert!((0..32).all(|_| curve.step_1ms().unwrap() == (0, 0)));
     }
 
     #[test]
@@ -383,6 +456,7 @@ mod tests {
             for (delay, frame_ms, speed, climb) in [
                 (35, 33, 0.0, 0.0),
                 (85, 33, 0.0, 0.0),
+                (120, 83, 0.0, 0.0),
                 (55, 33, 35.0, 0.0),
                 (55, 33, 160.0, 0.0),
                 (55, 33, 125.0, 60.0),
@@ -390,6 +464,7 @@ mod tests {
                 (55, 33, 260.0, 0.0),
                 (90, 33, 260.0, 0.0),
                 (90, 16, 260.0, 0.0),
+                (120, 83, 125.0, 60.0),
             ] {
                 let mut planner = CurveSession::create_planner(&model, seed).unwrap();
                 let mut curve = CurveSession::new(&mut planner, cfg.clone()).unwrap();
@@ -415,7 +490,11 @@ mod tests {
                 let mut on_target_streak = 0;
                 let mut reversal_recovery_ms = [None; 2];
                 const TARGET_RADIUS_PX: f32 = 5.0;
-                let measurement_start = if speed == 0.0 { 950 } else { 650 };
+                let measurement_start = match (speed == 0.0, frame_ms) {
+                    (true, 83) => 1300,
+                    (true, _) => 950,
+                    _ => 650,
+                };
                 for ms in 0..history.len() {
                     history[ms] = (x, y);
                     if ms >= delay && (ms - delay) % frame_ms == 0 {
@@ -492,12 +571,18 @@ mod tests {
                      first 20ms dwell={first_dwell:?}ms recoveries={reversal_recovery_ms:?}ms"
                 );
                 if speed == 0.0 {
-                    assert!(p95 <= 2.5, "stationary error={p95:.1}px");
-                    assert_eq!(worst_stationary_report, 0);
+                    let tolerance = if frame_ms == 83 { TARGET_RADIUS_PX } else { 2.5 };
+                    assert!(p95 <= tolerance, "stationary error={p95:.1}px");
+                    if frame_ms != 83 {
+                        assert_eq!(worst_stationary_report, 0);
+                    }
                     assert!(dwell_pct >= 99.0);
                 } else if frame_ms == 33 && (speed < 260.0 || delay == 90) {
                     assert!(straight <= 8.0, "steady pursuit RMS={straight:.1}px");
                     assert!(p95 <= if delay > 60 { 54.0 } else { 28.0 });
+                } else if frame_ms == 83 {
+                    assert!(first_dwell.is_some(), "delayed pursuit never acquired the target");
+                    assert!(straight <= 14.5, "delayed steady pursuit RMS={straight:.1}px");
                 }
             }
         }
@@ -536,7 +621,7 @@ mod tests {
             }
             match frames.update(snapshot, now) {
                 ControlUpdate::Observe(target, _, age) => curve.observe_frame(target, (0, 0), age.as_micros() as i64).unwrap(),
-                ControlUpdate::Clear => curve.unavailable().unwrap(),
+                ControlUpdate::Clear => curve.unavailable(),
                 ControlUpdate::Keep => {}
             }
             let (dx, _) = curve.step_1ms().unwrap();

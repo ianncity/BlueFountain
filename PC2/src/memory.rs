@@ -627,6 +627,18 @@ impl TemporalMemory {
         }
 
         let prev_active_id = self.active_id;
+        let switch_threshold = if is_firing { 40.0 } else { 22.0 };
+        if dets.kill_markers.is_empty()
+            && manual_mag < switch_threshold
+            && self.tracks.iter().any(|t| {
+                Some(t.id) == prev_active_id
+                    && (1..=2).contains(&frame_idx.saturating_sub(t.last_seen_frame))
+                    && !t.is_dead_locked(frame_idx)
+                    && t.bounds.center().dist(centre) <= self.mem_cfg.max_acquire_px
+            })
+        {
+            return None;
+        }
         let selected_idx = match (prev_active_id, best_idx) {
             (Some(aid), Some(bi)) => {
                 if let Some(cur_idx) = self.tracks.iter().position(|t| {
@@ -640,8 +652,7 @@ impl TemporalMemory {
 
                     // While spraying (`is_firing`), require stronger lateral switch intent so vertical recoil
                     // control doesn't accidentally dump off target.
-                    let switch_thresh = if is_firing { 40.0 } else { 22.0 };
-                    let steered_idx = if manual_mag >= switch_thresh {
+                    let steered_idx = if manual_mag >= switch_threshold {
                         self.tracks
                             .iter()
                             .enumerate()
@@ -1013,6 +1024,15 @@ fn estimate_pyramid_cmc(
     side: usize,
     predicted_pan: Point,
 ) -> (f32, f32, bool) {
+    let (low, high) = curr_f.iter().zip(mask_f).filter(|&(_, &valid)| valid != 0)
+        .fold((u8::MAX, u8::MIN), |(low, high), (&value, _)| (low.min(value), high.max(value)));
+    if high.saturating_sub(low) < 8 {
+        // Flat backgrounds cannot distinguish a camera move from a still frame.
+        return (0.0, 0.0, false);
+    }
+    if prev_f == curr_f && prev_c == curr_c {
+        return (0.0, 0.0, true);
+    }
     let coarse_scale = side as f32 / COARSE_SIDE as f32;
     let seed_cx = (predicted_pan.x / coarse_scale).round().clamp(-14.0, 14.0) as i32;
     let seed_cy = (predicted_pan.y / coarse_scale).round().clamp(-14.0, 14.0) as i32;
@@ -1568,6 +1588,40 @@ mod tests {
             }
         }
         assert_eq!(aim.unwrap().firing_drift_px_s, 0.0);
+    }
+
+    #[test]
+    fn brief_detector_dropout_does_not_switch_to_a_bystander() {
+        let mut memory = TemporalMemory::new(736, MemoryConfig::default(), DetectionConfig::default());
+        let active = body_at(350.0, 310.0, true);
+        let other = body_at(485.0, 310.0, true);
+        let mut step = |seq: u64, bodies| {
+            memory.update(&[], 736, seq * 33_333, 2560, 1440, (0, 0), false,
+                &FrameDetections { bodies, ..Default::default() })
+        };
+        let first = step(1, vec![active, other]).unwrap();
+        assert!(step(2, vec![other]).is_none());
+        assert!(step(3, vec![other]).is_none());
+        assert_eq!(step(4, vec![active, other]).unwrap().track_id, first.track_id);
+        assert!(step(5, vec![other]).is_none());
+        assert!(step(6, vec![other]).is_none());
+        assert_ne!(step(7, vec![other]).unwrap().track_id, first.track_id);
+    }
+
+    #[test]
+    fn textureless_camera_motion_uses_sent_counts() {
+        let scale = MemoryConfig { fixed_counts_per_px: Some([2.0; 2]), ..MemoryConfig::default() };
+        let mut memory = TemporalMemory::new(736, scale, DetectionConfig::default());
+        let rgb = vec![128; 736 * 736 * 3];
+        for frame in 0..5 {
+            let dets = FrameDetections {
+                bodies: vec![body_at(440.0 - 14.0 * frame as f32, 320.0, true)],
+                ..Default::default()
+            };
+            let counts = if frame == 0 { (0, 0) } else { (28, 0) };
+            let aim = memory.update(&rgb, 736, 1 + frame * 33_333, 2560, 1440, counts, false, &dets).unwrap();
+            assert!(aim.vel_px_s.x.abs() < 1.0, "stationary target acquired false velocity: {aim:?}");
+        }
     }
 
     #[test]

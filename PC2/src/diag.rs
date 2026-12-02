@@ -76,6 +76,7 @@ pub struct Telemetry {
     ctrl_ticks: AtomicU64,
     ctrl_dx_accum: AtomicI64,
     ctrl_dy_accum: AtomicI64,
+    last_move_age_us: AtomicU32,
     gate_held: AtomicBool,
     firing: AtomicBool,
     makcu_ok: AtomicBool,
@@ -116,6 +117,7 @@ impl Telemetry {
             ctrl_ticks: AtomicU64::new(0),
             ctrl_dx_accum: AtomicI64::new(0),
             ctrl_dy_accum: AtomicI64::new(0),
+            last_move_age_us: AtomicU32::new(0),
             gate_held: AtomicBool::new(false),
             firing: AtomicBool::new(false),
             makcu_ok: AtomicBool::new(true),
@@ -215,6 +217,10 @@ impl Telemetry {
         self.gate_held.store(false, Ordering::Relaxed);
         self.firing.store(firing, Ordering::Relaxed);
         self.makcu_ok.store(connected, Ordering::Relaxed);
+    }
+
+    pub fn record_move_age(&self, age: Duration) {
+        self.last_move_age_us.store(age.as_micros().clamp(1, u32::MAX as u128) as u32, Ordering::Relaxed);
     }
 }
 
@@ -536,6 +542,7 @@ pub struct WindowMetrics {
     pub ctrl_hz: f64,
     pub ctrl_dx: i64,
     pub ctrl_dy: i64,
+    pub move_age_ms: Option<f64>,
     pub gate_held: bool,
     pub firing: bool,
     pub makcu_ok: bool,
@@ -633,6 +640,10 @@ impl TelemetryWindow {
             ctrl_hz: d_ctrl as f64 / dt,
             ctrl_dx: d_dx,
             ctrl_dy: d_dy,
+            move_age_ms: match t.last_move_age_us.swap(0, Ordering::Relaxed) {
+                0 => None,
+                us => Some(f64::from(us) / 1000.0),
+            },
             gate_held: t.gate_held.load(Ordering::Relaxed),
             firing: t.firing.load(Ordering::Relaxed),
             makcu_ok: t.makcu_ok.load(Ordering::Relaxed),
@@ -665,6 +676,7 @@ pub fn render_panel(info: &StaticInfo, host: &HostSample, m: &WindowMetrics) -> 
     let gate_state = if m.gate_held { "ON " } else { "OFF" };
     let fire_state = if m.firing { "YES" } else { "no " };
     let up = format_uptime(m.uptime_s);
+    let move_age = m.move_age_ms.map_or_else(|| "--".to_owned(), |ms| format!("{ms:.1}ms"));
 
     format!(
         "=== PC2 Diagnostics ===  Up {up}  [{os} | {ep}]\n\
@@ -672,7 +684,7 @@ pub fn render_panel(info: &StaticInfo, host: &HostSample, m: &WindowMetrics) -> 
          System : CPU {hcpu:5.1}% (PC2 {pcpu:5.1}%, {cores}T) | RAM {used:.2}/{tot:.2} GiB ({rpct:4.1}%) | RSS {rss:.1} MiB\n\
          Stream : {rx_state} {rfps:5.1} fps | {mbps:5.2} Mbps | Dec {dec:4.1}ms | {res_str} | FEC {fec} Drop {nd}/{qd} | BFD1 {disc}\n\
          Model  : {mfps:5.1} fps | Infer {ims:5.1}ms (pk {pms:5.1}) | Grade {gms:4.1}ms | Loop {lms:5.1}ms | Conf {conf:.2}\n\
-         Frame  : Est. capture to result {age:5.1}ms (pk {peak_age:5.1})\n\
+         Frame  : Est. capture to result {age:5.1}ms (pk {peak_age:5.1}) | Before vision {before_vision:4.1}ms | To next move write {move_age}\n\
          Track  : {tgt_str} | Bodies {bodies} Heads {heads} | CPP ({cx:.2},{cy:.2}) | Hit {hit:3.0}%\n\
          MAKCU  : {makcu_state} ({port}) | Gate {gate_state} ({btn}) | Fire {fire_state} | Ctrl {chz:4.0} Hz d({dx:+},{dy:+})\n\
          Probe  : {probe}\n\
@@ -702,6 +714,7 @@ pub fn render_panel(info: &StaticInfo, host: &HostSample, m: &WindowMetrics) -> 
         lms = m.loop_ms,
         age = m.frame_age_ms,
         peak_age = m.peak_frame_age_ms,
+        before_vision = (m.frame_age_ms - m.loop_ms).max(0.0),
         conf = m.conf,
         bodies = m.bodies,
         heads = m.heads,
@@ -866,6 +879,7 @@ mod tests {
             );
         }
 
+        t.record_move_age(Duration::from_micros(35_500));
         let after = w.last_at + Duration::from_secs(1);
         let m = w.snapshot(&t, after);
         assert!((m.rx_fps - 30.0).abs() < 0.01);
@@ -875,6 +889,8 @@ mod tests {
         assert!((m.peak_infer_ms - 7.2).abs() < 0.01);
         assert_eq!(m.frame_age_ms, 22.0);
         assert_eq!(m.peak_frame_age_ms, 51.0);
+        assert_eq!(m.move_age_ms, Some(35.5));
+        assert_eq!(w.snapshot(&t, after + Duration::from_secs(1)).move_age_ms, None);
         assert!((m.hit_pct - 100.0).abs() < 0.01);
 
         let info = StaticInfo {
@@ -899,5 +915,6 @@ mod tests {
         let panel = render_panel(&info, &host, &m);
         assert!(panel.contains("CPU  32.5% (PC2  12.0%, 8T)"));
         assert!(panel.contains("Model  :  30.0 fps | Infer   7.2ms"));
+        assert!(panel.contains("To next move write 35.5ms"));
     }
 }

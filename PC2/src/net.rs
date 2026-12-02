@@ -622,6 +622,91 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "loads bundled ONNX and ABCurves models and replays recorded JPEG frames"]
+    fn recorded_frames_reach_abcurves_only_for_living_targets() {
+        use crate::classify::Detector;
+        use crate::config::Config;
+        use crate::curve::{CurveSession, ObservationTarget};
+        use crate::grade::GradeWorkspace;
+        use crate::makcu_out::SentCounts;
+        use crate::memory::TemporalMemory;
+        use crate::types::Point;
+        use crate::{ControlFrames, ControlUpdate, SharedSnapshot};
+        use std::path::Path;
+
+        const SIDE: usize = 736;
+        let mut cfg = Config::default();
+        cfg.memory.fixed_counts_per_px = Some([2.0, 2.0]);
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        crate::ensure_abcurves_dll_env(&cfg, Some(&root.join("pc2.toml")));
+        let model = CurveSession::load_model(cfg.curve.commitment_ms, None).unwrap();
+        // Centers are the annotated head centers in the original 736px crops.
+        let recordings = [
+            (include_bytes!("../tests/fixtures/alibi.jpg").as_slice(), None),
+            (include_bytes!("../tests/fixtures/player.jpg").as_slice(), Some(Point::new(448.0, 325.0))),
+            (include_bytes!("../tests/fixtures/small-head.jpg").as_slice(), Some(Point::new(435.0, 337.0))),
+        ];
+        for name in ["detector_640.onnx", "detector_640_cpu_int8.onnx"] {
+            let mut detector = Detector::open(&root.join("model").join(name), SIDE, &cfg.detection, &cfg.conditioning).unwrap();
+            assert_eq!(detector.model_side(), 640);
+            let mut rx = UdpFrameReceiver::bind("127.0.0.1:0", SIDE as u32).unwrap();
+            let mut rgb = vec![0; SIDE * SIDE * 3];
+            let mut workspace = GradeWorkspace::new(SIDE);
+            for (index, (jpeg, head)) in recordings.iter().enumerate() {
+                let sequence = index as u64 + 1;
+                let num_chunks = jpeg.len().div_ceil(CHUNK_DATA_BYTES) as u16;
+                let mut received = None;
+                for (chunk_index, bytes) in jpeg.chunks(CHUNK_DATA_BYTES).enumerate() {
+                    let packet = build_pkt(sequence, SIDE as u16, jpeg.len() as u32,
+                        chunk_index as u16, num_chunks, FLAG_JPEG, bytes);
+                    rx.pkt_buf[..packet.len()].copy_from_slice(&packet);
+                    received = rx.ingest_packet(packet.len(), &mut rgb).or(received);
+                }
+                let meta = received.expect("recorded frame should reassemble and decode");
+                detector.prepare_conditioned(&rgb, SIDE, &cfg.conditioning, &mut workspace).unwrap();
+                let detections = detector.run_prepared().unwrap();
+                if let Some(expected) = head {
+                    let head_error = detections.bodies.iter().filter_map(|b| b.head)
+                        .map(|b| b.center().dist(*expected)).min_by(f32::total_cmp);
+                    assert!(head_error.is_some_and(|e| e < 9.0), "{name} frame {sequence}, head error {head_error:?}");
+                }
+
+                let mut memory = TemporalMemory::new(SIDE as u32, cfg.memory.clone(), cfg.detection.clone());
+                let observed = memory.update(&rgb, SIDE, meta.sender_ts_us, meta.full_width,
+                    meta.full_height, (0, 0), false, &detections);
+                assert_eq!(observed.is_some(), head.is_some(), "{name} frame {sequence}");
+                let mut planner = CurveSession::create_planner(&model, 7).unwrap();
+                let mut curve = CurveSession::new(&mut planner, cfg.curve.clone()).unwrap();
+                let sampled_at = meta.estimated_sample_time();
+                let mut frames = ControlFrames::default();
+                let snapshot = SharedSnapshot {
+                    frame_seq: meta.seq,
+                    sampled_at,
+                    sent_at_sample: SentCounts::default(),
+                    target: observed.map(ObservationTarget::from),
+                };
+                // Simulate a result delivered 50ms after capture, with no hardware output.
+                if let ControlUpdate::Observe(target, _, age) =
+                    frames.update(Some(snapshot), sampled_at + Duration::from_millis(50))
+                {
+                    curve.observe_frame(target, (0, 0), age.as_micros() as i64).unwrap();
+                }
+                let mut total = (0, 0);
+                for _ in 0..120 {
+                    let (dx, dy) = curve.step_1ms().unwrap();
+                    total.0 += dx;
+                    total.1 += dy;
+                }
+                if head.is_some() {
+                    assert!(total.0 > 5, "{name} frame {sequence} should move right: {total:?}");
+                } else {
+                    assert_eq!(total, (0, 0), "{name} should ignore Alibi");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn xor_fec_recovers_dropped_last_chunk_without_retransmit() {
         let side = 64u32;
         let raw_len = (side * side * 3) as usize;

@@ -41,6 +41,9 @@ use windows::Win32::System::Power::{ES_CONTINUOUS, ES_SYSTEM_REQUIRED, SetThread
 use windows::core::BOOL;
 
 static RUNNING: AtomicBool = AtomicBool::new(true);
+const MAX_OBSERVATION_AGE: Duration = Duration::from_millis(240);
+const MAX_TRAJECTORY_AGE: Duration = Duration::from_millis(310);
+const MAX_TRAJECTORY_WITHOUT_UPDATE: Duration = Duration::from_millis(180);
 
 #[cfg(windows)]
 unsafe extern "system" fn ctrl_handler(_ctrl_type: u32) -> BOOL {
@@ -119,8 +122,9 @@ struct SharedSnapshot {
 
 #[derive(Default)]
 struct ControlFrames {
+    gate_opened_at: Option<Instant>,
     last_seq: Option<u64>,
-    last_target_at: Option<Instant>,
+    last_target_times: Option<(Instant, Instant)>,
     missed_frames: u8,
 }
 
@@ -134,12 +138,13 @@ impl ControlFrames {
     fn update(&mut self, snapshot: Option<SharedSnapshot>, now: Instant) -> ControlUpdate {
         if let Some(snap) = snapshot
             && self.last_seq != Some(snap.frame_seq)
+            && self.gate_opened_at.is_none_or(|at| snap.sampled_at >= at)
         {
             self.last_seq = Some(snap.frame_seq);
             let age = now.saturating_duration_since(snap.sampled_at);
-            if age <= Duration::from_millis(240) {
+            if age <= MAX_OBSERVATION_AGE {
                 if let Some(target) = snap.target {
-                    self.last_target_at = Some(now);
+                    self.last_target_times = Some((snap.sampled_at, now));
                     self.missed_frames = 0;
                     return ControlUpdate::Observe(target, snap.sent_at_sample, age);
                 }
@@ -149,19 +154,64 @@ impl ControlFrames {
 
         // A new result can arrive late because of inference. Only expire a held
         // trajectory when fresh results keep missing or no usable result arrives.
-        if self.last_target_at.is_some_and(|at| {
-            self.missed_frames >= 3 || now.saturating_duration_since(at) > Duration::from_millis(180)
+        if self.last_target_times.is_some_and(|(sampled_at, received_at)| {
+            self.missed_frames >= 3
+                || now.saturating_duration_since(sampled_at) > MAX_TRAJECTORY_AGE
+                || now.saturating_duration_since(received_at) > MAX_TRAJECTORY_WITHOUT_UPDATE
         }) {
-            self.last_target_at = None;
+            self.last_target_times = None;
             return ControlUpdate::Clear;
         }
         ControlUpdate::Keep
     }
 }
 
+fn next_control_tick(scheduled: Instant, now: Instant, period: Duration) -> Instant {
+    let next = scheduled + period;
+    if next > now { next } else { now + period }
+}
+
 #[cfg(test)]
 mod control_frame_tests {
     use super::*;
+
+    #[test]
+    fn rejects_frames_sampled_before_the_current_gate_press() {
+        let opened_at = Instant::now();
+        let now = opened_at + Duration::from_millis(45);
+        let mut frames = ControlFrames { gate_opened_at: Some(opened_at), ..ControlFrames::default() };
+        let old = SharedSnapshot {
+            frame_seq: 1,
+            sampled_at: opened_at - Duration::from_millis(1),
+            sent_at_sample: SentCounts::default(),
+            target: Some(ObservationTarget {
+                error_px: Point::new(75.0, -20.0),
+                counts_per_px: Point::new(2.0, 2.0),
+                full_width: 2560,
+                velocity_px_s: Point::default(),
+                firing_drift_px_s: 0.0,
+            }),
+        };
+        assert!(matches!(frames.update(Some(old), now), ControlUpdate::Keep));
+        let current = SharedSnapshot { frame_seq: 2, sampled_at: opened_at + Duration::from_millis(4), ..old };
+        assert!(matches!(frames.update(Some(current), now), ControlUpdate::Observe(..)));
+        let mut reopened = ControlFrames { gate_opened_at: Some(now), ..ControlFrames::default() };
+        assert!(matches!(reopened.update(Some(current), now), ControlUpdate::Keep));
+    }
+
+    #[test]
+    fn minor_scheduler_oversleep_does_not_accumulate() {
+        let start = Instant::now();
+        let period = Duration::from_millis(1);
+        let oversleep = Duration::from_micros(50);
+        let mut deadline = start;
+        for tick in 1..=1000 {
+            deadline = next_control_tick(deadline, deadline + oversleep, period);
+            assert_eq!(deadline, start + period * tick);
+        }
+        let stalled_until = deadline + period * 5;
+        assert_eq!(next_control_tick(deadline, stalled_until, period), stalled_until + period);
+    }
 
     #[test]
     fn rejects_a_stale_result_and_clears_a_stalled_track() {
@@ -187,11 +237,11 @@ mod control_frame_tests {
         };
         assert!(matches!(frames.update(Some(new_snapshot), now), ControlUpdate::Observe(..)));
         assert!(matches!(
-            frames.update(Some(new_snapshot), now + Duration::from_millis(179)),
+            frames.update(Some(new_snapshot), now + Duration::from_millis(109)),
             ControlUpdate::Keep
         ));
         assert!(matches!(
-            frames.update(Some(new_snapshot), now + Duration::from_millis(181)),
+            frames.update(Some(new_snapshot), now + Duration::from_millis(111)),
             ControlUpdate::Clear
         ));
     }
@@ -408,15 +458,16 @@ fn main() {
         let mut next_tick = Instant::now();
         let mut frames = ControlFrames::default();
         let mut was_gated = false;
-        let mut active_gate_epoch = ctrl_makcu.gate_epoch();
+        let mut active_gate_epoch = ctrl_makcu.gate().epoch;
+        let mut awaiting_move_from = None;
 
         while RUNNING.load(Ordering::Relaxed) {
-            let gated = ctrl_makcu.is_gate_held();
-            if !gated {
+            if ctrl_makcu.gate().opened_at.is_none() {
                 if was_gated {
                     curve.reset();
                     was_gated = false;
                     frames = ControlFrames::default();
+                    awaiting_move_from = None;
                 }
                 ctrl_telemetry.record_control_idle(ctrl_makcu.is_firing(), ctrl_makcu.is_connected());
                 thread::sleep(Duration::from_millis(4));
@@ -434,43 +485,57 @@ fn main() {
                     std::hint::spin_loop();
                 }
             }
-            next_tick += tick;
-            next_tick = next_tick.max(Instant::now() + tick);
+            next_tick = next_control_tick(next_tick, Instant::now(), tick);
 
-            let gate_epoch = ctrl_makcu.gate_epoch();
-            if !was_gated || gate_epoch != active_gate_epoch {
+            let gate = ctrl_makcu.gate();
+            let Some(opened_at) = gate.opened_at else {
+                continue;
+            };
+            if !was_gated || gate.epoch != active_gate_epoch {
                 curve.reset();
                 was_gated = true;
-                active_gate_epoch = gate_epoch;
-                frames = ControlFrames::default();
+                active_gate_epoch = gate.epoch;
+                frames = ControlFrames { gate_opened_at: Some(opened_at), ..ControlFrames::default() };
+                awaiting_move_from = None;
             }
 
             let snapshot = ctrl_shared.lock().ok().and_then(|g| *g);
-            match frames.update(snapshot, Instant::now()) {
+            let now = Instant::now();
+            let firing = ctrl_makcu.is_firing();
+            if !firing && curve.stop_recoil() {
+                // Replan using the last valid observation with recoil removed.
+                frames.last_seq = None;
+                awaiting_move_from = None;
+            }
+            match frames.update(snapshot, now) {
                 ControlUpdate::Observe(mut target, sent_at_sample, age) => {
                     let movement = ctrl_makcu.sent_total().since(sent_at_sample);
-                    if !ctrl_makcu.is_firing() {
+                    if !firing {
                         target.firing_drift_px_s = 0.0;
                     }
                     if let Err(e) = curve.observe_frame(target, movement, age.as_micros() as i64) {
                         eprintln!("ABCurves observe reset ({e})");
                         curve.reset();
+                        awaiting_move_from = None;
+                    } else {
+                        awaiting_move_from = Some(now - age);
                     }
                 }
                 ControlUpdate::Clear => {
-                    if let Err(e) = curve.unavailable() {
-                        eprintln!("ABCurves target loss reset ({e})");
-                        curve.reset();
-                    }
+                    curve.unavailable();
+                    awaiting_move_from = None;
                 }
                 ControlUpdate::Keep => {}
             }
 
             match curve.step_1ms() {
                 Ok((dx, dy)) => {
-                    let (dx, dy) = ctrl_makcu.move_xy(dx, dy);
+                    let (dx, dy) = ctrl_makcu.move_xy(active_gate_epoch, dx, dy);
+                    if (dx != 0 || dy != 0) && let Some(sampled_at) = awaiting_move_from.take() {
+                        ctrl_telemetry.record_move_age(sampled_at.elapsed());
+                    }
                     ctrl_telemetry.record_control_tick(
-                        ctrl_makcu.is_firing(),
+                        firing,
                         ctrl_makcu.is_connected(),
                         dx,
                         dy,
@@ -479,8 +544,9 @@ fn main() {
                 Err(e) => {
                     eprintln!("ABCurves step reset ({e})");
                     curve.reset();
+                    awaiting_move_from = None;
                     ctrl_telemetry.record_control_tick(
-                        ctrl_makcu.is_firing(),
+                        firing,
                         ctrl_makcu.is_connected(),
                         0,
                         0,
@@ -500,7 +566,7 @@ fn main() {
     );
     let epoch = Instant::now();
     let mut gate_was_held = false;
-    let mut last_gate_epoch = makcu.gate_epoch();
+    let mut last_gate_epoch = makcu.gate().epoch;
     let mut last_frame_counts: Option<SentCounts> = None;
     let mut frame_seq = 0u64;
 
@@ -512,8 +578,9 @@ fn main() {
         let sampled_at = meta.estimated_sample_time();
         let sent_at_sample = makcu.sent_at(sampled_at);
 
-        let gated = makcu.is_gate_held();
-        let cur_epoch = makcu.gate_epoch();
+        let gate = makcu.gate();
+        let gated = gate.opened_at.is_some();
+        let cur_epoch = gate.epoch;
         if (!gated && gate_was_held) || cur_epoch.wrapping_sub(last_gate_epoch) >= 2 {
             memory.reset_on_gate_release();
         }
@@ -554,7 +621,7 @@ fn main() {
             meta.full_width,
             meta.full_height,
             sent,
-            makcu.is_firing(),
+            makcu.firing_at_capture(sampled_at),
             &dets,
         );
 
@@ -563,13 +630,7 @@ fn main() {
             frame_seq,
             sampled_at,
             sent_at_sample,
-            target: aim.map(|a| ObservationTarget {
-                error_px: a.error_px,
-                counts_per_px: a.counts_per_px,
-                full_width: a.full_width,
-                velocity_px_s: a.vel_px_s,
-                firing_drift_px_s: a.firing_drift_px_s,
-            }),
+            target: aim.map(ObservationTarget::from),
         };
         if let Ok(mut guard) = shared.lock() {
             *guard = Some(snap);

@@ -2,7 +2,7 @@
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -55,14 +55,28 @@ impl SentHistory {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+pub struct GateState {
+    pub epoch: u64,
+    pub opened_at: Option<Instant>,
+}
+
+impl GateState {
+    fn set(&mut self, pressed: bool) {
+        if pressed != self.opened_at.is_some() {
+            self.epoch = self.epoch.wrapping_add(1);
+            self.opened_at = pressed.then(Instant::now);
+        }
+    }
+}
+
 /// Thread-safe handle to the Medius serial bridge on PC2.
 pub struct MakcuBridge {
     device: Arc<Device>,
     port_name: String,
     summary: String,
-    gate_pressed: Arc<AtomicBool>,
-    gate_epoch: Arc<AtomicU64>,
-    left_pressed: Arc<AtomicBool>,
+    gate: Arc<Mutex<GateState>>,
+    firing_since: Arc<Mutex<Option<Instant>>>,
     connected: Arc<AtomicBool>,
     sent: Mutex<SentHistory>,
     _watcher_stop: Arc<AtomicBool>,
@@ -100,18 +114,16 @@ impl MakcuBridge {
             .map_err(|e| format!("Medius button catch failed: {e}"))?;
         let closer = stream.closer();
 
-        let gate_pressed = Arc::new(AtomicBool::new(false));
-        let gate_epoch = Arc::new(AtomicU64::new(0));
-        let left_pressed = Arc::new(AtomicBool::new(false));
+        let gate = Arc::new(Mutex::new(GateState::default()));
+        let firing_since = Arc::new(Mutex::new(None));
         let connected = Arc::new(AtomicBool::new(true));
         let stop = Arc::new(AtomicBool::new(false));
 
         spawn_button_watcher(
             Arc::clone(&dev),
             gate_btn,
-            Arc::clone(&gate_pressed),
-            Arc::clone(&gate_epoch),
-            Arc::clone(&left_pressed),
+            Arc::clone(&gate),
+            Arc::clone(&firing_since),
             Arc::clone(&connected),
             Arc::clone(&stop),
             stream,
@@ -121,9 +133,8 @@ impl MakcuBridge {
             device: dev,
             port_name,
             summary,
-            gate_pressed,
-            gate_epoch,
-            left_pressed,
+            gate,
+            firing_since,
             connected,
             sent: Mutex::new(SentHistory {
                 total: SentCounts::default(),
@@ -146,26 +157,27 @@ impl MakcuBridge {
         self.connected.load(Ordering::Relaxed)
     }
 
-    #[inline]
-    pub fn is_gate_held(&self) -> bool {
-        self.gate_pressed.load(Ordering::Relaxed)
-    }
-
-    /// Increments on every gate press/release transition so fast taps are never missed by polling.
-    #[inline]
-    pub fn gate_epoch(&self) -> u64 {
-        self.gate_epoch.load(Ordering::Relaxed)
+    pub fn gate(&self) -> GateState {
+        *self.gate.lock().unwrap()
     }
 
     /// True while left mouse button (firing/spraying) is physically pressed on the passthrough mouse.
     #[inline]
     pub fn is_firing(&self) -> bool {
-        self.left_pressed.load(Ordering::Relaxed)
+        self.firing_since.lock().unwrap().is_some()
+    }
+
+    pub fn firing_at_capture(&self, sampled_at: Instant) -> bool {
+        self.firing_since.lock().unwrap().is_some_and(|pressed_at| sampled_at >= pressed_at)
     }
 
     /// Queues relative motion for the next mouse report, even while the physical mouse is still.
-    pub fn move_xy(&self, dx: i32, dy: i32) -> (i32, i32) {
+    pub fn move_xy(&self, epoch: u64, dx: i32, dy: i32) -> (i32, i32) {
         if dx == 0 && dy == 0 {
+            return (0, 0);
+        }
+        let gate = self.gate();
+        if gate.epoch != epoch || gate.opened_at.is_none() || !self.is_connected() {
             return (0, 0);
         }
         let cx = dx.clamp(-32767, 32767) as i16;
@@ -284,9 +296,8 @@ fn build_summary(dev: &Device, mouse_scale: i16) -> String {
 fn spawn_button_watcher(
     device: Arc<Device>,
     gate_btn: Button,
-    gate_pressed: Arc<AtomicBool>,
-    gate_epoch: Arc<AtomicU64>,
-    left_pressed: Arc<AtomicBool>,
+    gate: Arc<Mutex<GateState>>,
+    firing_since: Arc<Mutex<Option<Instant>>>,
     connected: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
     stream: InputStream,
@@ -299,19 +310,19 @@ fn spawn_button_watcher(
             if let Some(ev) = stream.recv_timeout(Duration::from_millis(25)) {
                 match ev.input {
                     Input::Press(u) => {
-                        if u == gate_usage && !gate_pressed.swap(true, Ordering::Relaxed) {
-                            gate_epoch.fetch_add(1, Ordering::Relaxed);
+                        if u == gate_usage {
+                            gate.lock().unwrap().set(true);
                         }
                         if u == left_usage {
-                            left_pressed.store(true, Ordering::Relaxed);
+                            firing_since.lock().unwrap().get_or_insert_with(Instant::now);
                         }
                     }
                     Input::Release(u) => {
-                        if u == gate_usage && gate_pressed.swap(false, Ordering::Relaxed) {
-                            gate_epoch.fetch_add(1, Ordering::Relaxed);
+                        if u == gate_usage {
+                            gate.lock().unwrap().set(false);
                         }
                         if u == left_usage {
-                            left_pressed.store(false, Ordering::Relaxed);
+                            *firing_since.lock().unwrap() = None;
                         }
                     }
                     Input::Motion { .. } => {}
@@ -320,7 +331,7 @@ fn spawn_button_watcher(
 
             if !stream.is_connected() {
                 connected.store(false, Ordering::Relaxed);
-                clear_buttons(&gate_pressed, &gate_epoch, &left_pressed);
+                clear_buttons(&gate, &firing_since);
                 break;
             }
 
@@ -330,7 +341,7 @@ fn spawn_button_watcher(
                     .is_ok_and(|h| h.link_up && h.clone_configured && h.mouse_attached);
                 connected.store(ok, Ordering::Relaxed);
                 if !ok {
-                    clear_buttons(&gate_pressed, &gate_epoch, &left_pressed);
+                    clear_buttons(&gate, &firing_since);
                 }
                 last_health = Instant::now();
             }
@@ -338,11 +349,9 @@ fn spawn_button_watcher(
     });
 }
 
-fn clear_buttons(gate_pressed: &AtomicBool, gate_epoch: &AtomicU64, left_pressed: &AtomicBool) {
-    if gate_pressed.swap(false, Ordering::Relaxed) {
-        gate_epoch.fetch_add(1, Ordering::Relaxed);
-    }
-    left_pressed.store(false, Ordering::Relaxed);
+fn clear_buttons(gate: &Mutex<GateState>, firing_since: &Mutex<Option<Instant>>) {
+    gate.lock().unwrap().set(false);
+    *firing_since.lock().unwrap() = None;
 }
 
 fn parse_button(name: &str) -> Button {
