@@ -32,6 +32,8 @@ pub const TOTAL_CLASSES: usize = 6;
 
 const MAX_DETECTIONS: usize = 300;
 const VISION_BUDGET_US: u64 = 28_000;
+#[cfg(not(windows))]
+const CPU_INT8_REQUIRED_PERCENT: u64 = 90;
 const NMS_IOU_THRESHOLD: f32 = 0.70;
 const ALIBI_SUPPRESS_IOU: f32 = 0.45;
 const ALIBI_CONTAINMENT_CONF: f32 = 0.55;
@@ -496,6 +498,23 @@ fn build_ov_gpu_session(
 }
 
 #[cfg(not(windows))]
+fn build_ov_cpu_session(env: &Environment, model_path: &Path, threads: usize) -> Result<Session, String> {
+    let ep = ort::ep::OpenVINO::default()
+        .with_device_type("CPU")
+        .with_num_threads(threads)
+        .with_num_streams(1)
+        .build()
+        .error_on_failure();
+    build_base_session(env, 1)?
+        .with_optimization_level(GraphOptimizationLevel::Disable)
+        .map_err(|e| format!("{e}"))?
+        .with_execution_providers([ep])
+        .map_err(|e| format!("{e}"))?
+        .commit_from_file(model_path)
+        .map_err(|e| format!("{e}"))
+}
+
+#[cfg(not(windows))]
 fn open_best_linux_detector(
     env: &Environment,
     model_path: &Path,
@@ -546,21 +565,35 @@ fn open_best_linux_detector(
             }
         }
 
-        let ov_cpu_ep = ort::ep::OpenVINO::default()
-            .with_device_type("CPU")
-            .with_num_threads(cpu_threads)
-            .with_num_streams(1)
-            .build()
-            .error_on_failure();
-        if let Ok(b) = build_base_session(env, 1)
-            .and_then(|b| b.with_optimization_level(GraphOptimizationLevel::Disable).map_err(|e| format!("{e}")))
-            && let Ok(mut b) = b.with_execution_providers([ov_cpu_ep])
-            && let Ok(session) = b.commit_from_file(model_path)
-        {
+        if let Ok(session) = build_ov_cpu_session(env, model_path, cpu_threads) {
             let mut det = make_detector(session, "OpenVINO CPU", String::new(), side, cfg);
             if let Ok(us) = warmup_and_measure_us(&mut det, &warmup, 2, cfg, conditioning) {
-                notes.push(format!("OV-CPU({cpu_threads}T) {:.1}ms", us as f64 / 1000.0));
+                notes.push(format!("OV-CPU FP32({cpu_threads}T) {:.1}ms", us as f64 / 1000.0));
+                let model_side = det.model_side;
                 consider(us, det);
+                if model_path.file_name().is_some_and(|name| name == "detector_640.onnx") {
+                    let optimized = model_path.with_file_name("detector_640_cpu_int8.onnx");
+                    if optimized.is_file() {
+                        let probe = (|| {
+                            let session = build_ov_cpu_session(env, &optimized, cpu_threads)?;
+                            let mut det = make_detector(session, "OpenVINO CPU INT8", String::new(), side, cfg);
+                            if det.model_side != model_side {
+                                return Err(format!("expected {model_side}px input, got {}px", det.model_side));
+                            }
+                            let time = warmup_and_measure_us(&mut det, &warmup, 2, cfg, conditioning)?;
+                            Ok::<_, String>((time, det))
+                        })();
+                        match probe {
+                            Ok((time, det)) => {
+                                notes.push(format!("OV-CPU INT8({cpu_threads}T) {:.1}ms", time as f64 / 1000.0));
+                                if time * 100 <= us * CPU_INT8_REQUIRED_PERCENT {
+                                    consider(time, det);
+                                }
+                            }
+                            Err(error) => notes.push(format!("OV-CPU INT8: {}", short_probe_err(&error))),
+                        }
+                    }
+                }
             }
         }
     } else if hw_vulkan {
@@ -639,8 +672,7 @@ fn open_best_linux_detector(
 }
 
 impl Detector {
-    /// Uses the highest detail that meets the vision budget on the current host.
-    /// A different model path or an explicit profile pin bypasses the resolution search.
+    /// Benchmarks backends at the configured detector's input size.
     pub fn open(
         model_path: &Path,
         side: usize,
@@ -651,30 +683,11 @@ impl Detector {
             return Err(format!("ONNX model not found: {}", model_path.display()));
         }
         let env = ort_env()?;
-        let mut best = Self::open_profile(env, model_path, side, cfg, conditioning)?;
-        let mut profile_timings = vec![format!("{}px {:.1}ms", best.1.model_side, best.0 as f64 / 1000.0)];
-        if cfg.latency_profiles && model_path.file_name().is_some_and(|name| name == "detector_640.onnx") {
-            for candidate in ["detector_512.onnx", "detector_448.onnx"] {
-                if best.0 <= VISION_BUDGET_US {
-                    break;
-                }
-                let path = model_path.with_file_name(candidate);
-                if !path.is_file() {
-                    return Err(format!("Latency profile missing: {}", path.display()));
-                }
-                let result = Self::open_profile(env, &path, side, cfg, conditioning)?;
-                profile_timings.push(format!("{}px {:.1}ms", result.1.model_side, result.0 as f64 / 1000.0));
-                if result.0 < best.0 {
-                    best = result;
-                }
-            }
-        }
-        let (us, mut detector) = best;
+        let (us, mut detector) = Self::open_profile(env, model_path, side, cfg, conditioning)?;
         let budget_note = if us > VISION_BUDGET_US { " | over 28ms vision budget" } else { "" };
         detector.probe_note = format!(
-            "{} | selected {}px {:.1}ms | tested {}{}",
-            detector.probe_note, detector.model_side, us as f64 / 1000.0,
-            profile_timings.join(", "), budget_note
+            "{} | {}px {:.1}ms{}",
+            detector.probe_note, detector.model_side, us as f64 / 1000.0, budget_note
         );
         Ok(detector)
     }
@@ -1335,7 +1348,7 @@ mod tests {
         let model = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("model")
             .join("detector_640.onnx");
-        let mut det = Detector::open(&model, 736, &DetectionConfig { latency_profiles: false, ..DetectionConfig::default() }, &ConditioningConfig::default())
+        let mut det = Detector::open(&model, 736, &DetectionConfig::default(), &ConditioningConfig::default())
             .expect("open ONNX 640 detector");
         assert_eq!(det.model_side, 640);
         assert_eq!(det.frame_side, 736);
@@ -1367,6 +1380,29 @@ mod tests {
             infer_total / 10.0
         );
         assert!(last_empty);
+    }
+
+    #[test]
+    #[ignore = "loads the bundled mixed-precision detector"]
+    fn mixed_precision_detector_runs_full_size_inference() {
+        let model = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("model")
+            .join("detector_640_cpu_int8.onnx");
+        let cfg = DetectionConfig::default();
+        let conditioning = ConditioningConfig::default();
+        let session = build_base_session(ort_env().unwrap(), 1)
+            .unwrap()
+            .commit_from_file(model)
+            .unwrap();
+        assert_eq!(inspect_model_io(&session, 736), (640, false, false));
+
+        let mut detector = make_detector(session, "CPU", String::new(), 736, &cfg);
+        let blank = vec![0; 736 * 736 * 3];
+        let mut workspace = GradeWorkspace::new(736);
+        detector
+            .prepare_conditioned(&blank, 736, &conditioning, &mut workspace)
+            .unwrap();
+        assert!(detector.run_prepared().unwrap().bodies.is_empty());
     }
 
     #[test]

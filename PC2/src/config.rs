@@ -35,7 +35,6 @@ pub struct ConditioningConfig {
 #[serde(default)]
 pub struct DetectionConfig {
     pub model_path: String,
-    pub latency_profiles: bool,
     pub base_conf: f32,
     pub relaxed_conf: f32,
     pub relax_frames: u32,
@@ -110,7 +109,6 @@ impl Default for DetectionConfig {
     fn default() -> Self {
         Self {
             model_path: "model/detector_640.onnx".to_owned(),
-            latency_profiles: true,
             base_conf: 0.32,
             relaxed_conf: 0.28,
             relax_frames: 8,
