@@ -488,6 +488,14 @@ fn ensure_abcurves_dll_env(cfg: &Config, cfg_path: Option<&std::path::Path>) {
 #[cfg(not(windows))]
 fn ensure_abcurves_dll_env(_cfg: &Config, _cfg_path: Option<&std::path::Path>) {}
 
+#[cfg(test)]
+fn replay_asset_dir() -> std::path::PathBuf {
+    match std::env::var_os("PC2_REPLAY_ASSET_DIR") {
+        Some(path) => path.into(),
+        None => std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")),
+    }
+}
+
 fn fatal_exit(msg: &str) -> ! {
     eprintln!("FATAL: {msg}");
     thread::sleep(Duration::from_secs(4));

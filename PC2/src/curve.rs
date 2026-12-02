@@ -16,6 +16,8 @@ const PI_F64: f64 = std::f64::consts::PI;
 const STATIONARY_SPEED_PX_S: f32 = 45.0;
 const MAX_PREDICTION_MS: f32 = 220.0;
 const MAX_STARTUP_SILENT_SAMPLES: usize = 80;
+// Reserve 5ms under the 50ms replay budget for planning and control scheduling.
+const ACQUISITION_BUDGET_MS: usize = 45;
 
 /// Target payload fed from vision thread to `CurveSession`.
 #[derive(Clone, Copy, Debug)]
@@ -46,10 +48,11 @@ pub struct CurveSession<'a> {
     samples: VecDeque<Sample>,
     tick_us: i64,
     skipped_time_us: i64,
-    starting_motion: bool,
+    startup_credit_ticks: usize,
     last_observation: Option<(i64, Vec2)>,
     previous_capture_us: Option<i64>,
     started: bool,
+    emitted_motion: bool,
     on_target: bool,
     recoil_in_plan: bool,
     static_bias: Vec2,
@@ -79,7 +82,7 @@ fn external_model_dirs(commitment_ms: u32, config_path: Option<&Path>) -> Vec<Pa
     }
     push_base(&mut dirs, Path::new("."));
     #[cfg(test)]
-    push_base(&mut dirs, Path::new(env!("CARGO_MANIFEST_DIR")));
+    push_base(&mut dirs, &crate::replay_asset_dir());
     dirs
 }
 
@@ -141,10 +144,11 @@ impl<'a> CurveSession<'a> {
             samples: VecDeque::with_capacity(64),
             tick_us: 0,
             skipped_time_us: 0,
-            starting_motion: false,
+            startup_credit_ticks: 0,
             last_observation: None,
             previous_capture_us: None,
             started: false,
+            emitted_motion: false,
             on_target: false,
             recoil_in_plan: false,
             static_bias: Vec2::default(),
@@ -163,10 +167,11 @@ impl<'a> CurveSession<'a> {
         self.samples.clear();
         self.tick_us = 0;
         self.skipped_time_us = 0;
-        self.starting_motion = false;
+        self.startup_credit_ticks = 0;
         self.last_observation = None;
         self.previous_capture_us = None;
         self.started = false;
+        self.emitted_motion = false;
         self.on_target = false;
         self.recoil_in_plan = false;
         self.static_bias = Vec2::default();
@@ -251,6 +256,7 @@ impl<'a> CurveSession<'a> {
             }
             self.samples.clear();
             self.last_observation = None;
+            self.emitted_motion = false;
             self.static_bias = Vec2::default();
             self.rem_x = 0.0;
             self.rem_y = 0.0;
@@ -272,6 +278,18 @@ impl<'a> CurveSession<'a> {
         error.x += self.static_bias.x;
         error.y += self.static_bias.y;
 
+        // Keep the initial surge responsive. With fresh feedback, plan only
+        // part of the remaining stationary approach before the next correction.
+        if self.emitted_motion
+            && stationary
+            && frame_age_us < 30_000
+            && firing_drift.abs() < 1.0
+            && radius_px >= 16.0
+        {
+            error.x *= 0.65;
+            error.y *= 0.65;
+        }
+
         if self.last_observation.is_some_and(|(last_capture, last)| {
             last_capture == capture_us && last.x == error.x && last.y == error.y
         }) {
@@ -281,7 +299,9 @@ impl<'a> CurveSession<'a> {
             .relative(error, capture_us, self.tick_us)
             .map_err(|e| format!("relative({error:?} @ {capture_us}/{}) failed: {e}", self.tick_us))?;
         if !self.started && radius_px >= 5.0 {
-            self.starting_motion = true;
+            let frame_age_ms = (frame_age_us.max(0) / 1000) as usize;
+            let remaining_ms = ACQUISITION_BUDGET_MS.saturating_sub(frame_age_ms);
+            self.startup_credit_ticks = MAX_STARTUP_SILENT_SAMPLES - remaining_ms;
         }
         self.started = true;
         self.recoil_in_plan |= firing_drift != 0.0;
@@ -289,25 +309,23 @@ impl<'a> CurveSession<'a> {
         Ok(())
     }
 
-    /// Emits at most one nonzero report per tick. At acquisition, consume the
-    /// planner's silent prefix immediately because the source frame already
-    /// spent time in capture and inference.
+    /// Emits at most one nonzero report per tick. Preserve some native onset
+    /// timing on fresh frames and shorten the silence as the frame gets older.
     pub fn step_1ms(&mut self) -> Result<(i32, i32), String> {
         if !self.started || self.on_target {
             return Ok((0, 0));
         }
         let mut report = self.step_sample()?;
-        if self.starting_motion {
-            self.starting_motion = false;
-            for _ in 0..MAX_STARTUP_SILENT_SAMPLES {
-                if report != (0, 0) {
-                    break;
-                }
-                let previous_tick_us = self.tick_us;
-                report = self.step_sample()?;
-                self.skipped_time_us += self.tick_us - previous_tick_us;
+        let startup_credit_ticks = std::mem::take(&mut self.startup_credit_ticks);
+        for _ in 0..startup_credit_ticks {
+            if report != (0, 0) {
+                break;
             }
+            let previous_tick_us = self.tick_us;
+            report = self.step_sample()?;
+            self.skipped_time_us += self.tick_us - previous_tick_us;
         }
+        self.emitted_motion |= report != (0, 0);
         Ok(report)
     }
 
@@ -376,7 +394,7 @@ mod tests {
     fn prepare_test_abcurves_lib() {
         #[cfg(windows)]
         {
-            let dll = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("abcurves.dll");
+            let dll = crate::replay_asset_dir().join("abcurves.dll");
             assert!(dll.exists(), "missing {}", dll.display());
             unsafe { std::env::set_var("ABCURVES_LIBRARY", &dll) };
         }
@@ -482,7 +500,13 @@ mod tests {
         prepare_test_abcurves_lib();
 
         let scale = [2.4f32, 1.6];
-        let cfg = CurveConfig::default();
+        let mut cfg = CurveConfig::default();
+        if let Ok(commitment) = std::env::var("PC2_REPLAY_COMMITMENT_MS") {
+            cfg.commitment_ms = commitment
+                .parse()
+                .expect("PC2_REPLAY_COMMITMENT_MS must be 8, 16, or 32");
+            assert!(matches!(cfg.commitment_ms, 8 | 16 | 32));
+        }
         let model = CurveSession::load_model(cfg.commitment_ms, None).unwrap();
         for seed in [7, 19, 23] {
             for (delay, frame_ms, speed, climb) in [
@@ -735,40 +759,41 @@ mod tests {
         prepare_test_abcurves_lib();
 
         let model = CurveSession::load_model(16, None).expect("load 16ms model");
-        let mut planner = CurveSession::create_planner(&model, 7).expect("create planner");
-        let mut session =
-            CurveSession::new(&mut planner, CurveConfig::default()).expect("controller");
-
-        session
-            .observe(
+        let run = |frame_age_ms: i64| {
+            let mut planner = CurveSession::create_planner(&model, 7).expect("create planner");
+            let cfg = CurveConfig { commitment_ms: 16, ..CurveConfig::default() };
+            let mut session = CurveSession::new(&mut planner, cfg).expect("controller");
+            session.observe_frame(
                 ObservationTarget {
                     error_px: Point::new(140.0, -30.0),
                     counts_per_px: Point::new(1.5, 1.5),
                     full_width: 2560,
                     velocity_px_s: Point::default(),
                     firing_drift_px_s: 0.0,
-                }, (0, 0),
-            )
-            .expect("submit observation");
+                },
+                (0, 0),
+                frame_age_ms * 1000,
+            ).expect("submit observation");
 
-        let mut total_x = 0i32;
-        let mut total_y = 0i32;
-        let mut first_move_ms = None;
-        for ms in 0..320 {
-            let (dx, dy) = session.step_1ms().expect("step 1ms");
-            if first_move_ms.is_none() && (dx != 0 || dy != 0) {
-                first_move_ms = Some(ms);
+            let mut total = (0, 0);
+            let mut first_move_ms = None;
+            for ms in 0..320 {
+                let (dx, dy) = session.step_1ms().expect("step 1ms");
+                if (dx, dy) != (0, 0) {
+                    first_move_ms.get_or_insert(ms);
+                }
+                total.0 += dx;
+                total.1 += dy;
             }
-            total_x += dx;
-            total_y += dy;
-        }
-        eprintln!(
-            "ABCurves onset at {:?}ms | 320ms totals: dx={total_x}, dy={total_y}",
-            first_move_ms
-        );
-        assert_eq!(first_move_ms, Some(0), "first native movement should be sent on the acquisition tick");
-        assert!(total_x > 20, "expected rightward ABCurves motion, got {total_x}");
-        assert!(total_y < 0, "expected upward (negative screen Y) motion, got {total_y}");
+            assert!(total.0 > 20 && total.1 < 0, "unexpected motion totals {total:?}");
+            first_move_ms.expect("the target should produce a report")
+        };
+        let fresh_onset = run(0);
+        let delayed_onset = run(20);
+        eprintln!("ABCurves onset after observation: fresh {fresh_onset}ms, 20ms-old frame {delayed_onset}ms");
+        assert!(fresh_onset > 20);
+        assert_eq!(delayed_onset, fresh_onset - 20);
+        assert_eq!(run(100), 0);
     }
 
     #[test]
@@ -843,6 +868,7 @@ mod tests {
         let mut total_x = 0i32;
         let mut total_y = 0i32;
         let mut max_step = 0i32;
+        let mut reports = Vec::with_capacity(450);
 
         for ms in 0..450 {
             if ms % 33 == 0 {
@@ -864,16 +890,101 @@ mod tests {
             max_step = max_step.max(dx.abs()).max(dy.abs());
             total_x += dx;
             total_y += dy;
+            reports.push((dx, dy));
         }
         let landed_x = total_x as f32 / cpp;
         let landed_y = total_y as f32 / cpp;
         eprintln!(
             "260px diagonal flick @ 450ms | target=({err_x:.1}, {err_y:.1}) landed=({landed_x:.1}, {landed_y:.1}) max_1ms_step={max_step}"
         );
+        // Aggregate over 10ms to limit the effect of single-count HID quantization.
+        let speeds = reports.chunks_exact(10).map(|window| {
+            let (x, y) = window.iter().fold((0, 0), |(x, y), &(dx, dy)| (x + dx, y + dy));
+            (x as f32).hypot(y as f32) / (cpp * 0.010)
+        });
+        let (peak_bin, peak_speed) = speeds.enumerate()
+            .max_by(|a, b| a.1.total_cmp(&b.1)).unwrap();
+        let path_px: f32 = reports.iter()
+            .map(|&(dx, dy)| (dx as f32).hypot(dy as f32) / cpp)
+            .sum();
+        eprintln!(
+            "Flick kinematics: peak 10ms speed {peak_speed:.0}px/s at {}ms, path length {:.2}× endpoint displacement",
+            peak_bin * 10 + 5, path_px / landed_x.hypot(landed_y),
+        );
         assert!((landed_x - err_x).abs() < 15.0);
         assert!((landed_y - err_y).abs() < 15.0);
         // Ensures no single-tick instantaneous teleport snap (>15 counts/ms would look inhuman for 282px flick)
         assert!(max_step < 25, "inhuman single-ms spike: {max_step}");
+    }
+
+    #[test]
+    #[ignore = "loads bundled abcurves library"]
+    fn aim_trajectory_reference_replay() {
+        use std::io::{BufWriter, Write};
+
+        prepare_test_abcurves_lib();
+        let cfg = CurveConfig::default();
+        let model = CurveSession::load_model(cfg.commitment_ms, None).unwrap();
+        let mut output = std::env::var_os("PC2_REPLAY_TRAJECTORIES").map(|path| {
+            let mut file = BufWriter::new(std::fs::File::create(path).unwrap());
+            writeln!(file, "seed,target_x_px,target_y_px,time_ms,x_counts,y_counts").unwrap();
+            file
+        });
+        let focal = focal_px_from_hfov(2560, cfg.seed_hfov_deg);
+        let counts_per_px = 1.5f32;
+        let rad_per_count = 1.0 / (focal * f64::from(counts_per_px));
+        let mut endpoint_errors = Vec::new();
+        for seed in [7, 11, 19, 23, 29] {
+            for distance in [80.0, 160.0, 280.0] {
+                for direction in 0..8 {
+                    let angle = std::f32::consts::FRAC_PI_4 * direction as f32;
+                    let target = Point::new(distance * angle.cos(), distance * angle.sin());
+                    let aim = pixels_to_common_counts(target, 2560, cfg.seed_hfov_deg);
+                    let mut planner = CurveSession::create_planner(&model, seed).unwrap();
+                    let mut session = CurveSession::new(&mut planner, cfg.clone()).unwrap();
+                    let mut sent = (0, 0);
+                    let remaining = |(x, y)| {
+                        let yaw = aim.x * COMMON_RADIANS_PER_COUNT - f64::from(x) * rad_per_count;
+                        let pitch = aim.y * COMMON_RADIANS_PER_COUNT + f64::from(y) * rad_per_count;
+                        let horizontal = yaw.tan();
+                        Point::new(
+                            (horizontal * focal) as f32,
+                            (-pitch.tan() * (1.0 + horizontal * horizontal).sqrt() * focal) as f32,
+                        )
+                    };
+                    for ms in 0..=900 {
+                        if ms % 10 == 0 && let Some(file) = &mut output {
+                            writeln!(file, "{seed},{},{},{ms},{},{}", target.x, target.y, sent.0, sent.1).unwrap();
+                        }
+                        if ms % 33 == 0 {
+                            session.observe(ObservationTarget {
+                                error_px: remaining(sent),
+                                counts_per_px: Point::new(counts_per_px, counts_per_px),
+                                full_width: 2560,
+                                velocity_px_s: Point::default(),
+                                firing_drift_px_s: 0.0,
+                            }, (0, 0)).unwrap();
+                        }
+                        let (dx, dy) = session.step_1ms().unwrap();
+                        sent.0 += dx;
+                        sent.1 += dy;
+                    }
+                    let error = remaining(sent).dist(Point::default());
+                    endpoint_errors.push(error);
+                    if error >= 8.0 {
+                        eprintln!("seed {seed}, target {target:?}, endpoint error {error:.2}px");
+                    }
+                }
+            }
+        }
+        if let Some(file) = &mut output {
+            file.flush().unwrap();
+        }
+        endpoint_errors.sort_by(f32::total_cmp);
+        let p95 = endpoint_errors[(endpoint_errors.len() * 95).div_ceil(100) - 1];
+        let worst = endpoint_errors.last().unwrap();
+        eprintln!("Endpoint error across {} trials: p95 {p95:.2}px, max {worst:.2}px", endpoint_errors.len());
+        assert!(p95 < 8.0 && *worst < 15.0);
     }
 
     #[test]

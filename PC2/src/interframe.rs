@@ -69,8 +69,25 @@ impl PatchTemplate {
         let second = coarse.into_iter().filter_map(|(cost, x, y)| {
             ((x - bx).abs().max((y - by).abs()) > 4).then_some(cost)
         }).min().unwrap_or(i32::MAX);
-        (score < self.energy / 4 && second.saturating_sub(score) > self.energy / 16)
-            .then_some(Point::new(bx as f32, by as f32))
+        if score >= self.energy / 4 || second.saturating_sub(score) <= self.energy / 16 {
+            return None;
+        }
+        let mut center = Point::new(bx as f32, by as f32);
+        // An exact match already gives the displacement. For a textured match
+        // between pixels, fit the cost minimum using its two neighbors per axis.
+        if score != 0 {
+            if x_range.contains(&(bx - 1)) && x_range.contains(&(bx + 1)) {
+                center.x += subpixel_offset(
+                    self.cost(rgb, side, bx - 1, by), score, self.cost(rgb, side, bx + 1, by),
+                );
+            }
+            if y_range.contains(&(by - 1)) && y_range.contains(&(by + 1)) {
+                center.y += subpixel_offset(
+                    self.cost(rgb, side, bx, by - 1), score, self.cost(rgb, side, bx, by + 1),
+                );
+            }
+        }
+        Some(center)
     }
 
     fn cost(&self, rgb: &[u8], side: usize, x: i32, y: i32) -> i32 {
@@ -85,6 +102,17 @@ impl PatchTemplate {
         }
         squares - sum * sum / PATCH_SAMPLES as i32
     }
+}
+
+fn subpixel_offset(before: i32, center: i32, after: i32) -> f32 {
+    if before < center || after < center {
+        return 0.0;
+    }
+    let curvature = before + after - 2 * center;
+    if curvature == 0 {
+        return 0.0;
+    }
+    (before - after) as f32 / (2 * curvature) as f32
 }
 
 #[derive(Clone, Copy, Default)]

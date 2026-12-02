@@ -4,6 +4,8 @@ version = "0.1.0"
 edition = "2024"
 description = "Dual-PC inference, 10-frame memory, ABCurves motion planner, and Medius HID controller"
 
+[workspace]
+
 [dependencies]
 abcurves-native = { path = "vendor/abcurves/rust/abcurves" }
 half = "2.7"

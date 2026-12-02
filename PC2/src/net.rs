@@ -474,7 +474,7 @@ fn parse_header(pkt: &[u8]) -> Option<ChunkHeader> {
     })
 }
 
-fn decode_jpeg_into(src: &[u8], expected_side: u16, dst: &mut [u8]) -> bool {
+pub(crate) fn decode_jpeg_into(src: &[u8], expected_side: u16, dst: &mut [u8]) -> bool {
     let options = DecoderOptions::default().jpeg_set_out_colorspace(ColorSpace::RGB);
     let mut decoder = JpegDecoder::new_with_options(ZCursor::new(src), options);
     if decoder.decode_headers().is_err() {
@@ -706,6 +706,38 @@ mod tests {
     }
 
     #[test]
+    fn interframe_match_resolves_fractional_motion_on_recorded_texture() {
+        use crate::interframe::PatchTemplate;
+        use crate::types::{Point, Rect};
+
+        const SIDE: usize = 736;
+        let mut rgb = vec![0; SIDE * SIDE * 3];
+        assert!(decode_jpeg_into(include_bytes!("../tests/fixtures/player.jpg"), SIDE as u16, &mut rgb));
+        let template = PatchTemplate::new(&rgb, SIDE, Rect {
+            x: 428.0, y: 309.0, w: 40.0, h: 32.0,
+        }).unwrap();
+        let mut shifted = vec![0; rgb.len()];
+        // Translate the recorded patch 3.5px right and 2.5px up.
+        for y in 290..355 {
+            for x in 410..485 {
+                let at = ((y + 2) * SIDE + x - 4) * 3;
+                let below = at + SIDE * 3;
+                let out = (y * SIDE + x) * 3;
+                for ch in 0..3 {
+                    let sum = u16::from(rgb[at + ch]) + u16::from(rgb[at + 3 + ch])
+                        + u16::from(rgb[below + ch]) + u16::from(rgb[below + 3 + ch]);
+                    shifted[out + ch] = ((sum + 2) / 4) as u8;
+                }
+            }
+        }
+        let expected = Point::new(451.5, 322.5);
+        let found = template.match_near(&shifted, SIDE, expected, 6).unwrap();
+        let error = found.dist(expected);
+        eprintln!("Fractional match error {error:.3}px");
+        assert!(error < 0.40, "expected {expected:?}, found {found:?}");
+    }
+
+    #[test]
     fn background_pan_does_not_become_target_velocity_during_fire() {
         use crate::curve::ObservationTarget;
         use crate::interframe::{CameraReference, PatchTemplate};
@@ -763,7 +795,6 @@ mod tests {
         use crate::makcu_out::SentCounts;
         use crate::types::{Point, Rect};
         use crate::{ControlFrames, ControlUpdate, SharedSnapshot, SharedVision};
-        use std::path::Path;
 
         const SIDE: usize = 736;
         const DETECTOR_PERIOD: usize = 83;
@@ -772,7 +803,7 @@ mod tests {
         const INPUT_DELAY: usize = 8;
         const CPP: f32 = 2.0;
         let cfg = Config::default();
-        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let root = crate::replay_asset_dir();
         crate::ensure_abcurves_dll_env(&cfg, Some(&root.join("pc2.toml")));
         let model = CurveSession::load_model(cfg.curve.commitment_ms, None).unwrap();
         let mut capture = vec![0; SIDE * SIDE * 3];
@@ -882,6 +913,15 @@ mod tests {
         }
     }
 
+    fn replay_detector_side() -> usize {
+        let Ok(value) = std::env::var("PC2_REPLAY_MODEL_SIDE") else {
+            return 640;
+        };
+        let side = value.parse().expect("PC2_REPLAY_MODEL_SIDE must be 448, 512, or 640");
+        assert!(matches!(side, 448 | 512 | 640), "unsupported replay model side {side}");
+        side
+    }
+
     #[test]
     #[ignore = "loads bundled ONNX and ABCurves models and replays recorded JPEG frames"]
     fn recorded_frames_reach_abcurves_only_for_living_targets() {
@@ -893,12 +933,11 @@ mod tests {
         use crate::memory::TemporalMemory;
         use crate::types::Point;
         use crate::{ControlFrames, ControlUpdate, SharedSnapshot};
-        use std::path::Path;
 
         const SIDE: usize = 736;
         let mut cfg = Config::default();
         cfg.memory.fixed_counts_per_px = Some([2.0, 2.0]);
-        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let root = crate::replay_asset_dir();
         crate::ensure_abcurves_dll_env(&cfg, Some(&root.join("pc2.toml")));
         let model = CurveSession::load_model(cfg.curve.commitment_ms, None).unwrap();
         // Centers are the annotated head centers in the original 736px crops.
@@ -907,9 +946,15 @@ mod tests {
             (include_bytes!("../tests/fixtures/player.jpg").as_slice(), Some(Point::new(448.0, 325.0))),
             (include_bytes!("../tests/fixtures/small-head.jpg").as_slice(), Some(Point::new(435.0, 337.0))),
         ];
-        for name in ["detector_640.onnx", "detector_640_cpu_int8.onnx"] {
+        let model_side = replay_detector_side();
+        let fp32 = format!("detector_{model_side}.onnx");
+        let mut models = vec![fp32.as_str()];
+        if model_side == 640 {
+            models.push("detector_640_cpu_int8.onnx");
+        }
+        for name in models {
             let mut detector = Detector::open(&root.join("model").join(name), SIDE, &cfg.detection, &cfg.conditioning).unwrap();
-            assert_eq!(detector.model_side(), 640);
+            assert_eq!(detector.model_side(), model_side);
             let mut rx = UdpFrameReceiver::bind("127.0.0.1:0", SIDE as u32).unwrap();
             let mut rgb = vec![0; SIDE * SIDE * 3];
             let mut workspace = GradeWorkspace::new(SIDE);
@@ -930,6 +975,7 @@ mod tests {
                     let head_error = detections.bodies.iter().filter_map(|b| b.head)
                         .map(|b| b.center().dist(*expected)).min_by(f32::total_cmp);
                     assert!(head_error.is_some_and(|e| e < 9.0), "{name} frame {sequence}, head error {head_error:?}");
+                    eprintln!("{name} frame {sequence}: head error {:.2}px", head_error.unwrap());
                 } else {
                     assert!(detector.reports_confirmed_decoy(), "{name} did not report the Alibi fixture");
                 }
@@ -979,17 +1025,18 @@ mod tests {
         use crate::curve::{CurveSession, ObservationTarget};
         use crate::grade::GradeWorkspace;
         use crate::memory::TemporalMemory;
-        use std::{path::Path, thread};
+        use std::thread;
 
         const SIDE: usize = 736;
         const FRAMES: u64 = 60;
         const FRAME_PERIOD: Duration = Duration::from_micros(33_333);
         let cfg = Config::default();
-        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let root = crate::replay_asset_dir();
         crate::ensure_abcurves_dll_env(&cfg, Some(&root.join("pc2.toml")));
-        let mut detector = Detector::open(&root.join("model/detector_640.onnx"), SIDE,
+        let model_side = replay_detector_side();
+        let mut detector = Detector::open(&root.join(format!("model/detector_{model_side}.onnx")), SIDE,
             &cfg.detection, &cfg.conditioning).unwrap();
-        assert_eq!(detector.model_side(), 640);
+        assert_eq!(detector.model_side(), model_side);
         let model = CurveSession::load_model(cfg.curve.commitment_ms, None).unwrap();
         let mut planner = CurveSession::create_planner(&model, 7).unwrap();
         let mut curve = CurveSession::new(&mut planner, cfg.curve.clone()).unwrap();
@@ -1001,6 +1048,8 @@ mod tests {
             include_bytes!("../tests/fixtures/small-head.jpg").as_slice(),
         ];
         let mut timings = Vec::new();
+        let mut prep_timings = Vec::new();
+        let mut inference_timings = Vec::new();
         let mut initial_motion = None;
 
         thread::scope(|scope| {
@@ -1026,16 +1075,22 @@ mod tests {
                 assert!(meta.seq > last_seq);
                 last_seq = meta.seq;
                 let sampled_at = meta.estimated_sample_time();
+                let prep_start = Instant::now();
                 detector.prepare_conditioned(&frame, SIDE, &cfg.conditioning, &mut grade).unwrap();
+                prep_timings.push(prep_start.elapsed());
+                let inference_start = Instant::now();
                 let detections = detector.run_prepared().unwrap();
+                inference_timings.push(inference_start.elapsed());
                 let aim = memory.update(&frame, SIDE, meta.sender_ts_us, meta.full_width,
                     meta.full_height, (0, 0), false, &detections).expect("recorded player should remain trackable");
                 timings.push(sampled_at.elapsed());
                 if initial_motion.is_none() {
-                    curve.observe_frame(ObservationTarget::from(aim), (0, 0), sampled_at.elapsed().as_micros() as i64).unwrap();
-                    if curve.step_1ms().unwrap() != (0, 0) {
-                        initial_motion = Some(sampled_at.elapsed());
-                    }
+                    let submitted_at = Instant::now();
+                    let frame_age = submitted_at.saturating_duration_since(sampled_at);
+                    curve.observe_frame(ObservationTarget::from(aim), (0, 0), frame_age.as_micros() as i64).unwrap();
+                    let tick = (0..250).find(|_| curve.step_1ms().unwrap() != (0, 0))
+                        .expect("a target should produce a nonzero ABCurves report");
+                    initial_motion = Some(frame_age + submitted_at.elapsed().max(Duration::from_millis(tick)));
                 }
                 if meta.seq == FRAMES {
                     break;
@@ -1046,13 +1101,19 @@ mod tests {
         });
 
         let first_motion = initial_motion.expect("a target should produce a nonzero ABCurves report");
-        timings.sort_unstable();
-        let p95 = timings[(timings.len() * 95).div_ceil(100) - 1];
-        eprintln!("{} processed {}/{FRAMES} frames, capture-to-vision p95 {:.2} ms, first motion {:.2} ms",
-            detector.probe_note(), timings.len(), p95.as_secs_f64() * 1000.0, first_motion.as_secs_f64() * 1000.0);
+        let p95 = |samples: &mut [Duration]| {
+            samples.sort_unstable();
+            samples[(samples.len() * 95).div_ceil(100) - 1]
+        };
+        let vision_p95 = p95(&mut timings);
+        let ms = |duration: Duration| duration.as_secs_f64() * 1000.0;
+        eprintln!("Selected {} | {} | processed {}/{FRAMES} frames, capture-to-vision p95 {:.2} ms, projected first software report {:.2} ms",
+            detector.backend_name(), detector.probe_note(), timings.len(), ms(vision_p95), ms(first_motion));
+        eprintln!("Stage p95: conditioning {:.2} ms, inference + postprocess {:.2} ms",
+            ms(p95(&mut prep_timings)), ms(p95(&mut inference_timings)));
         if std::env::var_os("PC2_REPLAY_ENFORCE_BUDGET").is_some() {
             assert_eq!(timings.len() as u64, FRAMES, "30 Hz input lost frames");
-            assert!(p95 <= Duration::from_millis(50), "vision p95 was {p95:?}");
+            assert!(vision_p95 <= Duration::from_millis(50), "vision p95 was {vision_p95:?}");
             assert!(first_motion <= Duration::from_millis(50), "first motion was {first_motion:?}");
         }
     }

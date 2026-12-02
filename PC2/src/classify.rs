@@ -468,18 +468,26 @@ fn probe_builtin_cpu(
     warmup: &[u8],
 ) -> Result<(u64, Detector), String> {
     let full_threads = cpu_infer_threads(cfg);
+    let backend = if model_path
+        .file_name()
+        .is_some_and(|name| name == "detector_640_cpu_int8.onnx")
+    {
+        "CPU INT8"
+    } else {
+        "CPU"
+    };
     let session = build_builtin_cpu_session(env, model_path, full_threads, false)?;
-    let mut best = make_detector(session, "CPU", String::new(), side, cfg);
+    let mut best = make_detector(session, backend, String::new(), side, cfg);
     let mut best_us = warmup_and_measure_us(&mut best, warmup, 2, cfg, conditioning)?;
-    let mut best_label = format!("CPU({full_threads}T)");
+    let mut best_label = format!("{backend}({full_threads}T)");
     let mut timings = vec![format!("{best_label} {:.1}ms", best_us as f64 / 1000.0)];
     let reserve_core = full_threads == 4 && cfg.infer_threads < full_threads;
     for threads in [full_threads, full_threads.saturating_sub(1)]
         .into_iter().take(1 + usize::from(reserve_core))
     {
-        let label = format!("CPU({threads}T spin{CPU_SPIN_US}us)");
+        let label = format!("{backend}({threads}T spin{CPU_SPIN_US}us)");
         let result = build_builtin_cpu_session(env, model_path, threads, true).and_then(|session| {
-            let mut detector = make_detector(session, "CPU", String::new(), side, cfg);
+            let mut detector = make_detector(session, backend, String::new(), side, cfg);
             let us = warmup_and_measure_us(&mut detector, warmup, 2, cfg, conditioning)?;
             Ok((us, detector))
         });
@@ -495,7 +503,7 @@ fn probe_builtin_cpu(
             Err(err) => timings.push(format!("{label} failed: {err}")),
         }
     }
-    best.probe_note = format!("{} | selected {best_label}", timings.join(" | "));
+    best.probe_note = format!("{} | preferred {best_label}", timings.join(" | "));
     Ok((best_us, best))
 }
 
@@ -588,6 +596,11 @@ fn open_best_linux_detector(
     let hw_vulkan = !using_ov && has_hardware_vulkan_icds();
     let cpu_threads = cpu_infer_threads(cfg);
     let warmup = vec![0u8; 3 * side * side];
+    let cpu_int8_model = model_path
+        .file_name()
+        .filter(|name| *name == "detector_640.onnx")
+        .map(|_| model_path.with_file_name("detector_640_cpu_int8.onnx"))
+        .filter(|path| path.is_file());
     let mut notes = Vec::new();
     if let Some(dri_note) = check_dri_access() {
         notes.push(dri_note.to_owned());
@@ -633,27 +646,24 @@ fn open_best_linux_detector(
                 notes.push(format!("OV-CPU FP32({cpu_threads}T) {:.1}ms", us as f64 / 1000.0));
                 let model_side = det.model_side;
                 consider(us, det);
-                if model_path.file_name().is_some_and(|name| name == "detector_640.onnx") {
-                    let optimized = model_path.with_file_name("detector_640_cpu_int8.onnx");
-                    if optimized.is_file() {
-                        let probe = (|| {
-                            let session = build_ov_cpu_session(env, &optimized, cpu_threads)?;
-                            let mut det = make_detector(session, "OpenVINO CPU INT8", String::new(), side, cfg);
-                            if det.model_side != model_side {
-                                return Err(format!("expected {model_side}px input, got {}px", det.model_side));
-                            }
-                            let time = warmup_and_measure_us(&mut det, &warmup, 2, cfg, conditioning)?;
-                            Ok::<_, String>((time, det))
-                        })();
-                        match probe {
-                            Ok((time, det)) => {
-                                notes.push(format!("OV-CPU INT8({cpu_threads}T) {:.1}ms", time as f64 / 1000.0));
-                                if time * 100 <= us * CPU_INT8_REQUIRED_PERCENT {
-                                    consider(time, det);
-                                }
-                            }
-                            Err(error) => notes.push(format!("OV-CPU INT8: {}", short_probe_err(&error))),
+                if let Some(optimized) = &cpu_int8_model {
+                    let probe = (|| {
+                        let session = build_ov_cpu_session(env, optimized, cpu_threads)?;
+                        let mut det = make_detector(session, "OpenVINO CPU INT8", String::new(), side, cfg);
+                        if det.model_side != model_side {
+                            return Err(format!("expected {model_side}px input, got {}px", det.model_side));
                         }
+                        let time = warmup_and_measure_us(&mut det, &warmup, 2, cfg, conditioning)?;
+                        Ok::<_, String>((time, det))
+                    })();
+                    match probe {
+                        Ok((time, det)) => {
+                            notes.push(format!("OV-CPU INT8({cpu_threads}T) {:.1}ms", time as f64 / 1000.0));
+                            if time * 100 <= us * CPU_INT8_REQUIRED_PERCENT {
+                                consider(time, det);
+                            }
+                        }
+                        Err(error) => notes.push(format!("OV-CPU INT8: {}", short_probe_err(&error))),
                     }
                 }
             }
@@ -716,14 +726,30 @@ fn open_best_linux_detector(
     }
 
     let (cpu_us, cpu_det) = probe_builtin_cpu(env, model_path, side, cfg, conditioning, &warmup)?;
+    let cpu_side = cpu_det.model_side();
     notes.push(cpu_det.probe_note().to_owned());
     consider(cpu_us, cpu_det);
+    if !using_ov && let Some(optimized) = &cpu_int8_model {
+        match probe_builtin_cpu(env, optimized, side, cfg, conditioning, &warmup) {
+            Ok((time, detector)) if detector.model_side() == cpu_side => {
+                notes.push(detector.probe_note().to_owned());
+                if time * 100 <= cpu_us * CPU_INT8_REQUIRED_PERCENT {
+                    consider(time, detector);
+                }
+            }
+            Ok((_, detector)) => notes.push(format!(
+                "CPU INT8: expected {cpu_side}px input, got {}px", detector.model_side()
+            )),
+            Err(error) => notes.push(format!("CPU INT8: {}", short_probe_err(&error))),
+        }
+    }
 
     let (win_us, mut win_det) =
         best.ok_or_else(|| format!("load {}: no usable EP", model_path.display()))?;
     if !using_ov && win_us >= 50_000 {
         notes.push("Intel iGPU? run ./setup_intel_gpu.sh".to_owned());
     }
+    notes.push(format!("selected {}", win_det.backend_name()));
     win_det.probe_note = notes.join(" | ");
     eprintln!("Backend probe: {}", win_det.probe_note);
     Ok((win_us, win_det))
@@ -1294,7 +1320,7 @@ mod tests {
     #[test]
     #[ignore = "loads the same bundled detector with both CPU thread policies"]
     fn bounded_cpu_spin_preserves_full_resolution_outputs() {
-        let model = Path::new(env!("CARGO_MANIFEST_DIR")).join("model/detector_640.onnx");
+        let model = crate::replay_asset_dir().join("model/detector_640.onnx");
         let env = ort_env().unwrap();
         let mut standard = build_builtin_cpu_session(env, &model, 4, false).unwrap();
         let mut tuned = build_builtin_cpu_session(env, &model, 3, true).unwrap();
@@ -1423,7 +1449,7 @@ mod tests {
             assert!(s.i0 < 736 && s.i1 < 736);
             assert_eq!(s.w0_q8 + s.w1_q8, 256);
         }
-        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("model");
+        let dir = crate::replay_asset_dir().join("model");
         let fp32 = dir.join("detector_640.onnx");
         assert_eq!(
             f16_io_model_candidate(&fp32),
@@ -1442,7 +1468,7 @@ mod tests {
     #[test]
     #[ignore = "loads bundled detector_640.onnx (+ detector_640_fp16_f16.onnx / detector_640_fp16.onnx)"]
     fn detector_onnx_runs_inference_on_blank_frame() {
-        let model = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        let model = crate::replay_asset_dir()
             .join("model")
             .join("detector_640.onnx");
         let mut det = Detector::open(&model, 736, &DetectionConfig::default(), &ConditioningConfig::default())
@@ -1482,7 +1508,7 @@ mod tests {
     #[test]
     #[ignore = "loads the bundled mixed-precision detector"]
     fn mixed_precision_detector_runs_full_size_inference() {
-        let model = Path::new(env!("CARGO_MANIFEST_DIR"))
+        let model = crate::replay_asset_dir()
             .join("model")
             .join("detector_640_cpu_int8.onnx");
         let cfg = DetectionConfig::default();
@@ -1502,10 +1528,79 @@ mod tests {
         assert!(detector.run_prepared().unwrap().bodies.is_empty());
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "measures forced Linux CPU configurations on recorded frames"]
+    fn recorded_cpu_inference_profiles() {
+        use crate::net::decode_jpeg_into;
+        use crate::types::Point;
+
+        const SIDE: usize = 736;
+        let model_dir = crate::replay_asset_dir().join("model");
+        let cfg = DetectionConfig::default();
+        let conditioning = ConditioningConfig::default();
+        let env = ort_env().unwrap();
+        let (_, openvino) = ort_runtime_info();
+        let fixtures = [
+            (include_bytes!("../tests/fixtures/alibi.jpg").as_slice(), None),
+            (include_bytes!("../tests/fixtures/player.jpg").as_slice(), Some(Point::new(448.0, 325.0))),
+            (include_bytes!("../tests/fixtures/small-head.jpg").as_slice(), Some(Point::new(435.0, 337.0))),
+        ].map(|(jpeg, expected)| {
+            let mut rgb = vec![0; SIDE * SIDE * 3];
+            assert!(decode_jpeg_into(jpeg, SIDE as u16, &mut rgb));
+            (rgb, expected)
+        });
+        let mut workspace = GradeWorkspace::new(SIDE);
+        for threads in 1..=cpu_infer_threads(&cfg) {
+            for (name, file) in [
+                ("FP32", "detector_640.onnx"),
+                ("INT8", "detector_640_cpu_int8.onnx"),
+            ] {
+                let model = model_dir.join(file);
+                for provider in ["ORT CPU", "OpenVINO CPU"].into_iter().take(1 + usize::from(*openvino)) {
+                    let session = match provider {
+                        "ORT CPU" => build_builtin_cpu_session(env, &model, threads, threads > 1),
+                        _ => build_ov_cpu_session(env, &model, threads),
+                    }.unwrap_or_else(|e| panic!("{provider} {name} ({threads} threads): {e}"));
+                    let mut detector = make_detector(session, provider, String::new(), SIDE, &cfg);
+                    assert_eq!(detector.model_side(), 640);
+                    let mut samples = Vec::with_capacity(24);
+                    let mut max_head_error = 0.0f32;
+                    for pass in 0..9 {
+                        for (rgb, expected) in &fixtures {
+                            let start = Instant::now();
+                            detector.prepare_conditioned(rgb, SIDE, &conditioning, &mut workspace).unwrap();
+                            let detections = detector.run_prepared().unwrap();
+                            if pass > 0 {
+                                samples.push(start.elapsed());
+                            }
+                            if let Some(expected) = expected {
+                                let error = detections.bodies.iter()
+                                    .filter_map(|b| b.head)
+                                    .map(|b| b.center().dist(*expected))
+                                    .min_by(f32::total_cmp)
+                                    .unwrap_or(f32::INFINITY);
+                                max_head_error = max_head_error.max(error);
+                            } else {
+                                assert!(detector.reports_confirmed_decoy() && detections.bodies.is_empty(),
+                                    "{provider} {name} ({threads} threads) failed decoy rejection");
+                            }
+                        }
+                    }
+                    samples.sort_unstable();
+                    eprintln!("{provider} {name} ({threads}T): p50 {:.2}ms, p95 {:.2}ms, max head error {max_head_error:.2}px",
+                        samples[samples.len() / 2].as_secs_f64() * 1000.0,
+                        samples[(samples.len() * 95).div_ceil(100) - 1].as_secs_f64() * 1000.0);
+                    assert!(max_head_error < 9.0, "{provider} {name} ({threads} threads) missed an annotated head");
+                }
+            }
+        }
+    }
+
     #[test]
     #[ignore = "loads the bundled low-latency detector profiles"]
     fn latency_profiles_run_full_crop_inference() {
-        let model_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("model");
+        let model_dir = crate::replay_asset_dir().join("model");
         let blank = vec![0; 736 * 736 * 3];
         let cfg = DetectionConfig::default();
         let conditioning = ConditioningConfig::default();

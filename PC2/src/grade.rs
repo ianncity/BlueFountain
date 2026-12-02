@@ -302,10 +302,6 @@ fn resize_grade_rgb_to_planes(
     pb: &mut [u8],
 ) {
     let src_stride = src_side * 3;
-    let max_x_off = src_stride - 6;
-    let n_fast = dst_side.saturating_sub(1);
-    let tail_off = (x_lut[n_fast].i0 * 3).min(src_stride - 3);
-
     for (oy, ys) in y_lut.iter().enumerate() {
         let r0 = &rgb[ys.i0 * src_stride..(ys.i0 + 1) * src_stride];
         let r1 = &rgb[ys.i1 * src_stride..(ys.i1 + 1) * src_stride];
@@ -320,18 +316,17 @@ fn resize_grade_rgb_to_planes(
         let dr = &mut pr[dst_row..dst_row + dst_side];
         let dg = &mut pg[dst_row..dst_row + dst_side];
         let db = &mut pb[dst_row..dst_row + dst_side];
-        for (ox, xs) in x_lut[..n_fast].iter().enumerate() {
-            let x0 = (xs.i0 * 3).min(max_x_off);
-            let p = &vslice[x0..x0 + 6];
+        for ((xs, r), (g, b)) in x_lut.iter().zip(dr.iter_mut()).zip(dg.iter_mut().zip(db.iter_mut())) {
+            let x0 = xs.i0 * 3;
+            let x1 = xs.i1 * 3;
+            let left = &vslice[x0..x0 + 3];
+            let right = &vslice[x1..x1 + 3];
             let wx0 = xs.w0_q8 as u16;
             let wx1 = xs.w1_q8 as u16;
-            dr[ox] = ((p[0] as u16 * wx0 + p[3] as u16 * wx1 + 128) >> 8) as u8;
-            dg[ox] = ((p[1] as u16 * wx0 + p[4] as u16 * wx1 + 128) >> 8) as u8;
-            db[ox] = ((p[2] as u16 * wx0 + p[5] as u16 * wx1 + 128) >> 8) as u8;
+            *r = ((left[0] as u16 * wx0 + right[0] as u16 * wx1 + 128) >> 8) as u8;
+            *g = ((left[1] as u16 * wx0 + right[1] as u16 * wx1 + 128) >> 8) as u8;
+            *b = ((left[2] as u16 * wx0 + right[2] as u16 * wx1 + 128) >> 8) as u8;
         }
-        dr[n_fast] = vslice[tail_off];
-        dg[n_fast] = vslice[tail_off + 1];
-        db[n_fast] = vslice[tail_off + 2];
 
         match (do_contrast, do_sat) {
             (true, true) => grade_planes_mode::<true, true>(dr, dg, db, contrast, saturation),
@@ -738,6 +733,28 @@ mod tests {
             &mut out16,
         );
         assert!(out16.iter().all(|v| (0.0..=1.0).contains(v)));
+    }
+
+    #[test]
+    fn bilinear_resize_preserves_right_edge_weights() {
+        let src_side = 8;
+        let rgb: Vec<u8> = (0..src_side * src_side)
+            .flat_map(|i| [((i % src_side) * 30) as u8; 3])
+            .collect();
+        let mut ws = GradeWorkspace::new(src_side);
+        let cfg = ConditioningConfig { contrast: 1.0, saturation: 1.0, sharpen: 0.0 };
+        let lut = std::array::from_fn(|i| i as u8);
+        for (dst_side, rightmost) in [(4, 195), (32, 210)] {
+            let axis = build_axis_lut(src_side, dst_side);
+            let mut out = vec![0; dst_side * dst_side * 3];
+            prepare_nchw(&rgb, src_side, dst_side, &axis, &axis, &cfg, &mut ws, &lut, &mut out);
+            for row in out.chunks_exact(dst_side) {
+                assert_eq!(row[dst_side - 1], rightmost);
+                if dst_side > src_side {
+                    assert_eq!(row[dst_side - 2], rightmost);
+                }
+            }
+        }
     }
 
     #[test]
