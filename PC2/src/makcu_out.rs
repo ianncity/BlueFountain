@@ -20,6 +20,11 @@ pub struct SentCounts {
 }
 
 impl SentCounts {
+    #[cfg(test)]
+    pub(crate) fn from_xy(x: i32, y: i32) -> Self {
+        Self { x: i64::from(x), y: i64::from(y) }
+    }
+
     pub fn since(self, earlier: Self) -> (i32, i32) {
         ((self.x - earlier.x) as i32, (self.y - earlier.y) as i32)
     }

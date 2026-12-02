@@ -33,6 +33,8 @@ pub struct AimOutput {
     pub counts_per_px: Point,
     /// Full desktop width from PC1 header.
     pub full_width: u16,
+    /// Detected head rectangle in capture coordinates, when visible.
+    pub head: Option<Rect>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -436,7 +438,7 @@ impl TemporalMemory {
             let body = dets.bodies[bi];
             let tr = &mut self.tracks[ti];
 
-            let world_vel = if let Some(prev) = tr.history.back() {
+            let (world_vel, obs_dt) = if let Some(prev) = tr.history.back() {
                 let obs_dt = if capture_ts_us > prev.ts_us {
                     ((capture_ts_us - prev.ts_us) as f32 * 1e-6).clamp(0.004, 0.25)
                 } else {
@@ -448,16 +450,16 @@ impl TemporalMemory {
                     .unwrap_or_else(|| (prev.bounds.center(), body.bounds.center()));
                 let dx_world = new_c.x - prev_c.x - (self.cumulative_pan.x - prev.cumulative_pan.x);
                 let dy_world = new_c.y - prev_c.y - (self.cumulative_pan.y - prev.cumulative_pan.y);
-                Point::new(
+                (Point::new(
                     (dx_world / obs_dt).clamp(-900.0, 900.0),
                     (dy_world / obs_dt).clamp(-900.0, 900.0),
-                )
+                ), obs_dt)
             } else {
-                Point::default()
+                (Point::default(), dt_s)
             };
 
-            tr.vel.x = update_velocity(tr.vel.x, world_vel.x);
-            tr.vel.y = update_velocity(tr.vel.y, world_vel.y);
+            tr.vel.x = update_velocity(tr.vel.x, world_vel.x, obs_dt);
+            tr.vel.y = update_velocity(tr.vel.y, world_vel.y, obs_dt);
             tr.bounds = body.bounds;
             tr.head = body.head;
             tr.torso = body.torso;
@@ -730,6 +732,7 @@ impl TemporalMemory {
             track_id: tr.id,
             counts_per_px: self.counts_per_px(),
             full_width,
+            head: tr.head,
         })
     }
 
@@ -749,12 +752,20 @@ impl TemporalMemory {
     }
 }
 
-fn update_velocity(previous: f32, measured: f32) -> f32 {
+fn update_velocity(previous: f32, measured: f32, dt_s: f32) -> f32 {
     // A detection interval can straddle a reversal and report a near-zero velocity.
     // Drop the old lead as soon as measured movement materially slows.
     let decelerating = previous.abs() > 90.0
         && previous * measured < 0.35 * previous * previous;
-    let weight = if decelerating { 0.80 } else { 0.35 };
+    let mut weight: f32 = if decelerating { 0.80 } else { 0.35 };
+    if dt_s > 0.05 {
+        weight = 1.0 - (1.0 - weight).powf(dt_s / 0.033);
+        if previous * measured < 0.0 && measured.abs() > 28.0 && previous.abs() > 52.0 {
+            // This interval may contain both directions. Its average understates
+            // the new speed after a reversal.
+            return measured.signum() * measured.abs().max(0.8 * previous.abs());
+        }
+    }
     previous + weight * (measured - previous)
 }
 

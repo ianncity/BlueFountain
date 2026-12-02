@@ -9,6 +9,7 @@ mod config;
 mod curve;
 mod diag;
 mod grade;
+mod interframe;
 mod makcu_out;
 mod memory;
 mod net;
@@ -26,6 +27,7 @@ use config::Config;
 use curve::{CurveSession, ObservationTarget};
 use diag::{StaticInfo, Telemetry};
 use grade::GradeWorkspace;
+use interframe::HeadTemplate;
 use makcu_out::{MakcuBridge, SentCounts};
 use memory::TemporalMemory;
 use net::{ReceivedMeta, UdpFrameReceiver};
@@ -120,6 +122,84 @@ struct SharedSnapshot {
     target: Option<ObservationTarget>,
 }
 
+#[derive(Clone, Copy)]
+struct TrackingSeed {
+    source: SharedSnapshot,
+    template: HeadTemplate,
+    target: ObservationTarget,
+}
+
+impl TrackingSeed {
+    fn follow(
+        &self,
+        rgb: &[u8],
+        side: usize,
+        sampled_at: Instant,
+        sent: SentCounts,
+        previous: Option<SharedSnapshot>,
+    ) -> Option<ObservationTarget> {
+        let age = sampled_at.checked_duration_since(self.source.sampled_at)?;
+        if age.is_zero() || age > Duration::from_millis(180) {
+            return None;
+        }
+        let previous = previous.filter(|snap| snap.sampled_at >= self.source.sampled_at
+            && sampled_at.saturating_duration_since(snap.sampled_at) >= Duration::from_millis(8))
+            .unwrap_or(self.source);
+        let last = previous.target?;
+        let dt = sampled_at.duration_since(previous.sampled_at).as_secs_f32().max(0.008);
+        let (dx, dy) = sent.since(previous.sent_at_sample);
+        let camera = Point::new(dx as f32 / self.target.counts_per_px.x, dy as f32 / self.target.counts_per_px.y);
+        let center = self.template.center;
+        let last_center = Point::new(center.x + last.error_px.x - self.target.error_px.x,
+            center.y + last.error_px.y - self.target.error_px.y);
+        let velocity = last.velocity_px_s;
+        let predicted = Point::new(last_center.x - camera.x + velocity.x * dt,
+            last_center.y - camera.y + velocity.y * dt);
+        let radius = (8.0 + 180.0 * dt).min(36.0).round() as i32;
+        let point = self.template.match_near(rgb, side, predicted, radius)?;
+        let shift = Point::new(point.x - center.x.round(), point.y - center.y.round());
+        let error_px = Point::new(self.target.error_px.x + shift.x, self.target.error_px.y + shift.y);
+        let vx = (error_px.x - last.error_px.x + camera.x) / dt;
+        let vy = (error_px.y - last.error_px.y + camera.y) / dt;
+        Some(ObservationTarget {
+            error_px,
+            velocity_px_s: Point::new(vx.clamp(-450.0, 450.0), vy.clamp(-450.0, 450.0)),
+            ..self.target
+        })
+    }
+}
+
+#[derive(Default)]
+struct SharedVision {
+    revision: u64,
+    latest: Option<SharedSnapshot>,
+    seed: Option<TrackingSeed>,
+}
+
+impl SharedVision {
+    fn publish(&mut self, mut result: SharedSnapshot) -> SharedSnapshot {
+        self.revision = self.revision.wrapping_add(1);
+        result.frame_seq = self.revision;
+        self.latest = Some(result);
+        result
+    }
+
+    fn publish_detection(&mut self, result: SharedSnapshot, template: Option<HeadTemplate>) {
+        let source = self.publish(result);
+        self.seed = template.zip(source.target).map(|(template, target)| TrackingSeed { source, template, target });
+    }
+
+    fn publish_tracking(&mut self, seed: TrackingSeed, result: SharedSnapshot) -> bool {
+        if self.seed.is_some_and(|current| current.source.frame_seq == seed.source.frame_seq)
+            && self.latest.is_none_or(|current| current.sampled_at < result.sampled_at)
+        {
+            self.publish(result);
+            return true;
+        }
+        false
+    }
+}
+
 #[derive(Default)]
 struct ControlFrames {
     gate_opened_at: Option<Instant>,
@@ -144,6 +224,9 @@ impl ControlFrames {
             let age = now.saturating_duration_since(snap.sampled_at);
             if age <= MAX_OBSERVATION_AGE {
                 if let Some(target) = snap.target {
+                    if self.last_target_times.is_some_and(|(at, _)| snap.sampled_at < at) {
+                        return ControlUpdate::Keep;
+                    }
                     self.last_target_times = Some((snap.sampled_at, now));
                     self.missed_frames = 0;
                     return ControlUpdate::Observe(target, snap.sent_at_sample, age);
@@ -392,7 +475,7 @@ fn main() {
     let side = cfg.network.side as usize;
     let raw_bytes = side * side * 3;
     let mailbox = Arc::new(LatestFrameMailbox::new(raw_bytes));
-    let shared = Arc::new(Mutex::new(None::<SharedSnapshot>));
+    let shared = Arc::new(Mutex::new(SharedVision::default()));
 
     let diag_thread = diag::spawn_dashboard(
         Arc::clone(&telemetry),
@@ -405,11 +488,29 @@ fn main() {
     // Thread 1: Dedicated UDP receive & JPEG decode (overlaps cleanly with iGPU inference).
     let rx_mailbox = Arc::clone(&mailbox);
     let rx_telemetry = Arc::clone(&telemetry);
+    let rx_shared = Arc::clone(&shared);
+    let rx_makcu = Arc::clone(&makcu);
     let rx_thread = thread::spawn(move || {
         let mut rx_buf = vec![0u8; raw_bytes];
         while RUNNING.load(Ordering::Relaxed) {
             match receiver.recv_latest(&mut rx_buf) {
                 Ok(Some(meta)) => {
+                    let gate = rx_makcu.gate();
+                    if let Some(opened_at) = gate.opened_at {
+                        let tracking = rx_shared.lock().ok().and_then(|vision| vision.seed.map(|seed| (seed, vision.latest)));
+                        if let Some((seed, previous)) = tracking && seed.source.sampled_at >= opened_at {
+                            let sampled_at = meta.estimated_sample_time();
+                            let sent_at_sample = rx_makcu.sent_at(sampled_at);
+                            if let Some(target) = seed.follow(&rx_buf, side, sampled_at, sent_at_sample, previous)
+                                && let Ok(mut vision) = rx_shared.lock()
+                                && vision.publish_tracking(seed, SharedSnapshot {
+                                    frame_seq: 0, sampled_at, sent_at_sample, target: Some(target),
+                                })
+                            {
+                                rx_telemetry.record_interframe();
+                            }
+                        }
+                    }
                     let overwrote = rx_mailbox.publish_swap(&mut rx_buf, meta);
                     rx_telemetry.record_rx(&meta, receiver.drain_counters(), overwrote);
                 }
@@ -499,7 +600,7 @@ fn main() {
                 awaiting_move_from = None;
             }
 
-            let snapshot = ctrl_shared.lock().ok().and_then(|g| *g);
+            let snapshot = ctrl_shared.lock().ok().and_then(|g| g.latest);
             let now = Instant::now();
             let firing = ctrl_makcu.is_firing();
             if !firing && curve.stop_recoil() {
@@ -568,7 +669,6 @@ fn main() {
     let mut gate_was_held = false;
     let mut last_gate_epoch = makcu.gate().epoch;
     let mut last_frame_counts: Option<SentCounts> = None;
-    let mut frame_seq = 0u64;
 
     while RUNNING.load(Ordering::Relaxed) {
         let Some(meta) = mailbox.take_swap(&mut rgb, Duration::from_millis(50)) else {
@@ -625,15 +725,17 @@ fn main() {
             &dets,
         );
 
-        frame_seq += 1;
+        let target = aim.map(ObservationTarget::from);
+        let template = aim.filter(|_| i_us >= 35_000)
+            .and_then(|aim| HeadTemplate::new(&rgb, side, aim.head?));
         let snap = SharedSnapshot {
-            frame_seq,
+            frame_seq: 0,
             sampled_at,
             sent_at_sample,
-            target: aim.map(ObservationTarget::from),
+            target,
         };
         if let Ok(mut guard) = shared.lock() {
-            *guard = Some(snap);
+            guard.publish_detection(snap, template);
         }
 
         let loop_us = frame_t0.elapsed().as_micros().min(u32::MAX as u128) as u32;

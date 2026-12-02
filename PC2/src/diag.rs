@@ -57,6 +57,7 @@ pub struct Telemetry {
     src_height: AtomicU32,
 
     infer_frames: AtomicU64,
+    interframe_updates: AtomicU32,
     frames_with_target: AtomicU64,
     last_grade_us: AtomicU32,
     last_infer_us: AtomicU32,
@@ -99,6 +100,7 @@ impl Telemetry {
             src_width: AtomicU32::new(0),
             src_height: AtomicU32::new(0),
             infer_frames: AtomicU64::new(0),
+            interframe_updates: AtomicU32::new(0),
             frames_with_target: AtomicU64::new(0),
             last_grade_us: AtomicU32::new(0),
             last_infer_us: AtomicU32::new(0),
@@ -217,6 +219,10 @@ impl Telemetry {
         self.gate_held.store(false, Ordering::Relaxed);
         self.firing.store(firing, Ordering::Relaxed);
         self.makcu_ok.store(connected, Ordering::Relaxed);
+    }
+
+    pub fn record_interframe(&self) {
+        self.interframe_updates.fetch_add(1, Ordering::Relaxed);
     }
 
     pub fn record_move_age(&self, age: Duration) {
@@ -524,6 +530,7 @@ pub struct WindowMetrics {
     pub queue_drops: u64,
     pub discoveries: u64,
     pub model_fps: f64,
+    pub interframe_hz: f64,
     pub infer_ms: f64,
     pub peak_infer_ms: f64,
     pub grade_ms: f64,
@@ -618,6 +625,7 @@ impl TelemetryWindow {
             queue_drops: t.rx_queue_drops.load(Ordering::Relaxed),
             discoveries: t.rx_discoveries.load(Ordering::Relaxed),
             model_fps: d_infer as f64 / dt,
+            interframe_hz: f64::from(t.interframe_updates.swap(0, Ordering::Relaxed)) / dt,
             infer_ms: t.last_infer_us.load(Ordering::Relaxed) as f64 / 1000.0,
             peak_infer_ms: peak_infer_us as f64 / 1000.0,
             grade_ms: t.last_grade_us.load(Ordering::Relaxed) as f64 / 1000.0,
@@ -685,7 +693,7 @@ pub fn render_panel(info: &StaticInfo, host: &HostSample, m: &WindowMetrics) -> 
          Stream : {rx_state} {rfps:5.1} fps | {mbps:5.2} Mbps | Dec {dec:4.1}ms | {res_str} | FEC {fec} Drop {nd}/{qd} | BFD1 {disc}\n\
          Model  : {mfps:5.1} fps | Infer {ims:5.1}ms (pk {pms:5.1}) | Grade {gms:4.1}ms | Loop {lms:5.1}ms | Conf {conf:.2}\n\
          Frame  : Est. capture to result {age:5.1}ms (pk {peak_age:5.1}) | Before vision {before_vision:4.1}ms | To next move write {move_age}\n\
-         Track  : {tgt_str} | Bodies {bodies} Heads {heads} | CPP ({cx:.2},{cy:.2}) | Hit {hit:3.0}%\n\
+         Track  : {tgt_str} | Bodies {bodies} Heads {heads} | CPP ({cx:.2},{cy:.2}) | Hit {hit:3.0}% | Interframe {interframe:.1} Hz\n\
          MAKCU  : {makcu_state} ({port}) | Gate {gate_state} ({btn}) | Fire {fire_state} | Ctrl {chz:4.0} Hz d({dx:+},{dy:+})\n\
          Probe  : {probe}\n\
          -----------------------------------------------------------------------------\n\
@@ -721,6 +729,7 @@ pub fn render_panel(info: &StaticInfo, host: &HostSample, m: &WindowMetrics) -> 
         cx = m.cpp_x,
         cy = m.cpp_y,
         hit = m.hit_pct,
+        interframe = m.interframe_hz,
         port = info.makcu_port,
         btn = info.gate_button,
         chz = m.ctrl_hz,

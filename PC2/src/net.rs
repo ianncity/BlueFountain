@@ -622,6 +622,202 @@ mod tests {
     }
 
     #[test]
+    fn recorded_head_supplies_fresh_control_updates_between_detector_results() {
+        use crate::curve::ObservationTarget;
+        use crate::interframe::HeadTemplate;
+        use crate::makcu_out::SentCounts;
+        use crate::types::{Point, Rect};
+        use crate::{ControlFrames, ControlUpdate, SharedSnapshot, SharedVision, TrackingSeed};
+
+        const SIDE: usize = 736;
+        let mut rgb = vec![0; SIDE * SIDE * 3];
+        let jpeg = include_bytes!("../tests/fixtures/player.jpg");
+        assert!(decode_jpeg_into(jpeg, SIDE as u16, &mut rgb));
+        let head = Rect { x: 428.0, y: 309.0, w: 40.0, h: 32.0 };
+        let template = HeadTemplate::new(&rgb, SIDE, head).unwrap();
+        let start = Instant::now();
+        let mut vision = SharedVision::default();
+        let sent = SentCounts::default();
+        let target = ObservationTarget {
+            error_px: Point::new(80.0, -43.0),
+            counts_per_px: Point::new(2.0, 2.0),
+            full_width: 2560,
+            velocity_px_s: Point::default(),
+            firing_drift_px_s: 0.0,
+        };
+        let source = vision.publish(SharedSnapshot {
+            frame_seq: 0, sampled_at: start, sent_at_sample: sent, target: Some(target),
+        });
+        let seed = TrackingSeed { source, template, target };
+        let mut frames = ControlFrames::default();
+        for (frame_ms, dx, dy) in [(132, -13, 8), (165, -5, 3)] {
+            let mut shifted = vec![0; rgb.len()];
+            for y in 280..370 {
+                for x in 390..500 {
+                    let from = (y * SIDE + x) * 3;
+                    let to = (((y as i32 + dy) as usize) * SIDE + (x as i32 + dx) as usize) * 3;
+                    shifted[to..to + 3].copy_from_slice(&rgb[from..from + 3]);
+                }
+            }
+            let sampled_at = start + Duration::from_millis(frame_ms);
+            let traced = seed.follow(&shifted, SIDE, sampled_at, sent, vision.latest).expect("reacquire recorded head");
+            assert!(traced.error_px.dist(Point::new(80.0 + dx as f32, -43.0 + dy as f32)) <= 1.0);
+            assert_eq!(traced.velocity_px_s.x.is_sign_positive(), frame_ms == 165);
+            vision.publish(SharedSnapshot { frame_seq: 0, sampled_at, sent_at_sample: sent, target: Some(traced) });
+            let received_at = sampled_at + Duration::from_millis(8);
+            let update = frames.update(vision.latest, received_at);
+            assert!(matches!(update, ControlUpdate::Observe(_, _, age) if age == Duration::from_millis(8)));
+            assert!(matches!(frames.update(Some(source), received_at), ControlUpdate::Keep));
+        }
+        let expired = start + Duration::from_millis(181);
+        assert!(seed.follow(&rgb, SIDE, expired, sent, vision.latest).is_none());
+        let fresh = start + Duration::from_millis(145);
+        assert!(seed.follow(&vec![128; rgb.len()], SIDE, fresh, sent, vision.latest).is_none());
+
+        let mut ambiguous = vec![128; rgb.len()];
+        for y in 308..=342 {
+            let src = (y * SIDE + 431) * 3;
+            for x in [409, 453] {
+                let dst = (y * SIDE + x) * 3;
+                ambiguous[dst..dst + 105].copy_from_slice(&rgb[src..src + 105]);
+            }
+        }
+        assert!(template.match_near(&ambiguous, SIDE, head.center(), 30).is_none());
+    }
+
+    #[test]
+    #[ignore = "loads the bundled ABCurves model for closed-loop replay"]
+    fn interframe_updates_reduce_error_with_12fps_inference() {
+        use crate::config::Config;
+        use crate::curve::{CurveSession, ObservationTarget};
+        use crate::interframe::HeadTemplate;
+        use crate::makcu_out::SentCounts;
+        use crate::types::{Point, Rect};
+        use crate::{ControlFrames, ControlUpdate, SharedSnapshot, SharedVision};
+        use std::path::Path;
+
+        const SIDE: usize = 736;
+        const DETECTOR_PERIOD: usize = 83;
+        const DETECTOR_DELAY: usize = 120;
+        const INPUT_PERIOD: usize = 33;
+        const INPUT_DELAY: usize = 8;
+        const CPP: f32 = 2.0;
+        let cfg = Config::default();
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        crate::ensure_abcurves_dll_env(&cfg, Some(&root.join("pc2.toml")));
+        let model = CurveSession::load_model(cfg.curve.commitment_ms, None).unwrap();
+        let mut capture = vec![0; SIDE * SIDE * 3];
+        let jpeg = include_bytes!("../tests/fixtures/player.jpg");
+        assert!(decode_jpeg_into(jpeg, SIDE as u16, &mut capture));
+        let world = |ms: usize| {
+            let phase = ms % 1200;
+            let travel = phase.min(1200 - phase) as f32;
+            Point::new(120.0 - 0.125 * travel, -30.0 + 0.060 * travel)
+        };
+        let relative = |ms, (x, y)| {
+            let point = world(ms);
+            Point::new(point.x - x as f32 / CPP, point.y - y as f32 / CPP)
+        };
+        let render = |rgb: &mut [u8], error: Point| {
+            rgb.fill(60);
+            let cx = (SIDE as f32 / 2.0 + error.x).round() as usize;
+            let cy = (SIDE as f32 / 2.0 + error.y).round() as usize;
+            for row in 0..48 {
+                let src = ((325 - 24 + row) * SIDE + 448 - 24) * 3;
+                let dst = ((cy - 24 + row) * SIDE + cx - 24) * 3;
+                rgb[dst..dst + 144].copy_from_slice(&capture[src..src + 144]);
+            }
+            Rect { x: cx as f32 - 20.0, y: cy as f32 - 16.0, w: 40.0, h: 32.0 }
+        };
+
+        for seed in [7, 19, 23] {
+            let simulate = |interframe: bool| {
+                let mut planner = CurveSession::create_planner(&model, seed).unwrap();
+                let mut curve = CurveSession::new(&mut planner, cfg.curve.clone()).unwrap();
+                let mut vision = SharedVision::default();
+                let mut frames = ControlFrames::default();
+                let mut rgb = vec![0; capture.len()];
+                let mut history = [(0, 0); 2000];
+                let mut output = (0, 0);
+                let mut errors = Vec::new();
+                let mut interframe_observations = 0;
+                let start = Instant::now();
+                let time = |ms| start + Duration::from_millis(ms as u64);
+                for ms in 0..history.len() {
+                    history[ms] = output;
+                    if ms >= DETECTOR_DELAY && (ms - DETECTOR_DELAY) % DETECTOR_PERIOD == 0 {
+                        let sampled = ms - DETECTOR_DELAY;
+                        let (x, y) = history[sampled];
+                        let error_px = relative(sampled, (x, y));
+                        let previous = world(sampled.saturating_sub(DETECTOR_PERIOD));
+                        let current = world(sampled);
+                        let velocity_px_s = Point::new(
+                            (current.x - previous.x) * (1000.0 / DETECTOR_PERIOD as f32),
+                            (current.y - previous.y) * (1000.0 / DETECTOR_PERIOD as f32),
+                        );
+                        let template = interframe.then(|| {
+                            let head = render(&mut rgb, error_px);
+                            HeadTemplate::new(&rgb, SIDE, head).unwrap()
+                        });
+                        vision.publish_detection(SharedSnapshot {
+                            frame_seq: 0,
+                            sampled_at: time(sampled),
+                            sent_at_sample: SentCounts::from_xy(x, y),
+                            target: Some(ObservationTarget {
+                                error_px,
+                                counts_per_px: Point::new(CPP, CPP),
+                                full_width: 2560,
+                                velocity_px_s,
+                                firing_drift_px_s: 0.0,
+                            }),
+                        }, template);
+                    }
+                    if ms >= INPUT_DELAY && (ms - INPUT_DELAY) % INPUT_PERIOD == 0
+                        && let Some(seed) = vision.seed
+                    {
+                        let sampled = ms - INPUT_DELAY;
+                        let (x, y) = history[sampled];
+                        render(&mut rgb, relative(sampled, (x, y)));
+                        let sent_at_sample = SentCounts::from_xy(x, y);
+                        if let Some(target) = seed.follow(&rgb, SIDE, time(sampled), sent_at_sample, vision.latest)
+                            && vision.publish_tracking(seed, SharedSnapshot {
+                                frame_seq: 0,
+                                sampled_at: time(sampled),
+                                sent_at_sample,
+                                target: Some(target),
+                            })
+                        {
+                            interframe_observations += 1;
+                        }
+                    }
+                    match frames.update(vision.latest, time(ms)) {
+                        ControlUpdate::Observe(target, at_capture, age) => {
+                            let since = SentCounts::from_xy(output.0, output.1).since(at_capture);
+                            curve.observe_frame(target, since, age.as_micros() as i64).unwrap();
+                        }
+                        ControlUpdate::Clear => curve.unavailable(),
+                        ControlUpdate::Keep => {}
+                    }
+                    let (dx, dy) = curve.step_1ms().unwrap();
+                    output.0 += dx;
+                    output.1 += dy;
+                    if ms >= 650 {
+                        errors.push(relative(ms, output).dist(Point::default()));
+                    }
+                }
+                errors.sort_by(f32::total_cmp);
+                (errors[errors.len() * 95 / 100], interframe_observations)
+            };
+            let (detector_only, _) = simulate(false);
+            let (with_interframe, observations) = simulate(true);
+            eprintln!("seed {seed}: p95 {detector_only:.1}px -> {with_interframe:.1}px with {observations} fresh visual updates");
+            assert!(observations >= 30, "only {observations} fresh visual updates");
+            assert!(with_interframe < detector_only * 0.75);
+            assert!(with_interframe <= 25.0, "p95 tracking error is {with_interframe:.1}px");
+        }
+    }
+
+    #[test]
     #[ignore = "loads bundled ONNX and ABCurves models and replays recorded JPEG frames"]
     fn recorded_frames_reach_abcurves_only_for_living_targets() {
         use crate::classify::Detector;

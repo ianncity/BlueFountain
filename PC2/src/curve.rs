@@ -15,6 +15,7 @@ use crate::types::Point;
 const PI_F64: f64 = std::f64::consts::PI;
 const STATIONARY_SPEED_PX_S: f32 = 45.0;
 const MAX_PREDICTION_MS: f32 = 220.0;
+const MAX_STARTUP_SILENT_SAMPLES: usize = 80;
 
 /// Target payload fed from vision thread to `CurveSession`.
 #[derive(Clone, Copy, Debug)]
@@ -44,6 +45,8 @@ pub struct CurveSession<'a> {
     cfg: CurveConfig,
     samples: VecDeque<Sample>,
     tick_us: i64,
+    skipped_time_us: i64,
+    starting_motion: bool,
     last_observation: Option<(i64, Vec2)>,
     previous_capture_us: Option<i64>,
     started: bool,
@@ -137,6 +140,8 @@ impl<'a> CurveSession<'a> {
             cfg,
             samples: VecDeque::with_capacity(64),
             tick_us: 0,
+            skipped_time_us: 0,
+            starting_motion: false,
             last_observation: None,
             previous_capture_us: None,
             started: false,
@@ -157,6 +162,8 @@ impl<'a> CurveSession<'a> {
         let _ = self.ctrl.reset_segment_session();
         self.samples.clear();
         self.tick_us = 0;
+        self.skipped_time_us = 0;
+        self.starting_motion = false;
         self.last_observation = None;
         self.previous_capture_us = None;
         self.started = false;
@@ -201,16 +208,16 @@ impl<'a> CurveSession<'a> {
             x: common_to_px * f64::from(target.counts_per_px.x),
             y: common_to_px * f64::from(target.counts_per_px.y),
         };
-        let capture_timestamp_us = self.tick_us.saturating_sub(frame_age_us);
-        let capture_us = capture_timestamp_us.max(0);
+        let capture_timestamp_us = self.tick_us - self.skipped_time_us - frame_age_us;
         // Sparse observations must lead across a longer gap between replans.
         let low_rate_allowance_ms = self.previous_capture_us.replace(capture_timestamp_us)
             .map_or(0.0, |previous| {
                 ((capture_timestamp_us - previous) as f32 * 0.001 - 35.0).clamp(0.0, 65.0)
             });
         let velocity = target.velocity_px_s;
-        let stationary = velocity.x * velocity.x + velocity.y * velocity.y
-            < STATIONARY_SPEED_PX_S * STATIONARY_SPEED_PX_S;
+        let speed_sq = velocity.x * velocity.x + velocity.y * velocity.y;
+        let capture_us = (self.tick_us - frame_age_us).max(0);
+        let stationary = speed_sq < STATIONARY_SPEED_PX_S * STATIONARY_SPEED_PX_S;
         let horizon_s = (frame_age_us as f32 * 0.001 + self.cfg.lead_ms + low_rate_allowance_ms)
             .min(MAX_PREDICTION_MS) * 0.001;
         let mut px = target.error_px;
@@ -239,6 +246,7 @@ impl<'a> CurveSession<'a> {
             // The native planner has already committed through the end of the
             // buffered segment. Cancel those reports and resume at its boundary.
             if let Some(last) = self.samples.back() {
+                self.skipped_time_us += last.timestamp_us - self.tick_us;
                 self.tick_us = last.timestamp_us;
             }
             self.samples.clear();
@@ -272,17 +280,38 @@ impl<'a> CurveSession<'a> {
         self.ctrl
             .relative(error, capture_us, self.tick_us)
             .map_err(|e| format!("relative({error:?} @ {capture_us}/{}) failed: {e}", self.tick_us))?;
+        if !self.started && radius_px >= 5.0 {
+            self.starting_motion = true;
+        }
         self.started = true;
         self.recoil_in_plan |= firing_drift != 0.0;
         self.last_observation = Some((capture_us, error));
         Ok(())
     }
 
-    /// Consumes one native 1 ms sample and preserves fractional device counts.
+    /// Emits at most one nonzero report per tick. At acquisition, consume the
+    /// planner's silent prefix immediately because the source frame already
+    /// spent time in capture and inference.
     pub fn step_1ms(&mut self) -> Result<(i32, i32), String> {
         if !self.started || self.on_target {
             return Ok((0, 0));
         }
+        let mut report = self.step_sample()?;
+        if self.starting_motion {
+            self.starting_motion = false;
+            for _ in 0..MAX_STARTUP_SILENT_SAMPLES {
+                if report != (0, 0) {
+                    break;
+                }
+                let previous_tick_us = self.tick_us;
+                report = self.step_sample()?;
+                self.skipped_time_us += self.tick_us - previous_tick_us;
+            }
+        }
+        Ok(report)
+    }
+
+    fn step_sample(&mut self) -> Result<(i32, i32), String> {
         if self.samples.is_empty() {
             let seg = self
                 .ctrl
@@ -369,8 +398,11 @@ mod tests {
             firing_drift_px_s: 0.0,
         };
         curve.observe(target, (0, 0)).unwrap();
-        for _ in 0..93 {
+        for _ in 0..120 {
             curve.step_1ms().unwrap();
+            if curve.samples.iter().any(|s| s.displacement.x != 0.0) {
+                break;
+            }
         }
         assert!(curve.samples.iter().any(|s| s.displacement.x != 0.0));
         curve.observe(ObservationTarget { error_px: Point::default(), ..target }, (0, 0)).unwrap();
@@ -733,6 +765,7 @@ mod tests {
             "ABCurves onset at {:?}ms | 320ms totals: dx={total_x}, dy={total_y}",
             first_move_ms
         );
+        assert_eq!(first_move_ms, Some(0), "first native movement should be sent on the acquisition tick");
         assert!(total_x > 20, "expected rightward ABCurves motion, got {total_x}");
         assert!(total_y < 0, "expected upward (negative screen Y) motion, got {total_y}");
     }
