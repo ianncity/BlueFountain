@@ -124,8 +124,17 @@ struct SharedSnapshot {
 
 #[derive(Clone, Copy)]
 struct TrackingSeed {
+    track_id: u64,
     source: SharedSnapshot,
     template: HeadTemplate,
+    target: ObservationTarget,
+}
+
+#[derive(Clone, Copy)]
+struct TrackedFrame {
+    sampled_at: Instant,
+    sent_at_sample: SentCounts,
+    center: Point,
     target: ObservationTarget,
 }
 
@@ -136,35 +145,47 @@ impl TrackingSeed {
         side: usize,
         sampled_at: Instant,
         sent: SentCounts,
-        previous: Option<SharedSnapshot>,
-    ) -> Option<ObservationTarget> {
+        previous: Option<TrackedFrame>,
+    ) -> Option<TrackedFrame> {
         let age = sampled_at.checked_duration_since(self.source.sampled_at)?;
-        if age.is_zero() || age > Duration::from_millis(180) {
+        let previous = previous.filter(|frame| {
+            let gap = sampled_at.saturating_duration_since(frame.sampled_at);
+            frame.sampled_at >= self.source.sampled_at
+                && (Duration::from_millis(8)..=Duration::from_millis(50)).contains(&gap)
+        });
+        let max_age_ms = if previous.is_some() { 240 } else { 180 };
+        if age.is_zero() || age > Duration::from_millis(max_age_ms) {
             return None;
         }
-        let previous = previous.filter(|snap| snap.sampled_at >= self.source.sampled_at
-            && sampled_at.saturating_duration_since(snap.sampled_at) >= Duration::from_millis(8))
-            .unwrap_or(self.source);
-        let last = previous.target?;
+        let previous = previous.unwrap_or(TrackedFrame {
+            sampled_at: self.source.sampled_at,
+            sent_at_sample: self.source.sent_at_sample,
+            center: self.template.center,
+            target: self.target,
+        });
         let dt = sampled_at.duration_since(previous.sampled_at).as_secs_f32().max(0.008);
         let (dx, dy) = sent.since(previous.sent_at_sample);
         let camera = Point::new(dx as f32 / self.target.counts_per_px.x, dy as f32 / self.target.counts_per_px.y);
         let center = self.template.center;
-        let last_center = Point::new(center.x + last.error_px.x - self.target.error_px.x,
-            center.y + last.error_px.y - self.target.error_px.y);
-        let velocity = last.velocity_px_s;
+        let last_center = previous.center;
+        let velocity = previous.target.velocity_px_s;
         let predicted = Point::new(last_center.x - camera.x + velocity.x * dt,
             last_center.y - camera.y + velocity.y * dt);
         let radius = (8.0 + 180.0 * dt).min(36.0).round() as i32;
         let point = self.template.match_near(rgb, side, predicted, radius)?;
         let shift = Point::new(point.x - center.x.round(), point.y - center.y.round());
         let error_px = Point::new(self.target.error_px.x + shift.x, self.target.error_px.y + shift.y);
-        let vx = (error_px.x - last.error_px.x + camera.x) / dt;
-        let vy = (error_px.y - last.error_px.y + camera.y) / dt;
-        Some(ObservationTarget {
-            error_px,
-            velocity_px_s: Point::new(vx.clamp(-450.0, 450.0), vy.clamp(-450.0, 450.0)),
-            ..self.target
+        let vx = (point.x - last_center.x + camera.x) / dt;
+        let vy = (point.y - last_center.y + camera.y) / dt;
+        Some(TrackedFrame {
+            sampled_at,
+            sent_at_sample: sent,
+            center: point,
+            target: ObservationTarget {
+                error_px,
+                velocity_px_s: Point::new(vx.clamp(-450.0, 450.0), vy.clamp(-450.0, 450.0)),
+                ..self.target
+            }
         })
     }
 }
@@ -174,6 +195,7 @@ struct SharedVision {
     revision: u64,
     latest: Option<SharedSnapshot>,
     seed: Option<TrackingSeed>,
+    last_match: Option<TrackedFrame>,
 }
 
 impl SharedVision {
@@ -184,16 +206,33 @@ impl SharedVision {
         result
     }
 
-    fn publish_detection(&mut self, result: SharedSnapshot, template: Option<HeadTemplate>) {
-        let source = self.publish(result);
-        self.seed = template.zip(source.target).map(|(template, target)| TrackingSeed { source, template, target });
+    fn publish_detection(&mut self, mut source: SharedSnapshot, template: Option<(u64, HeadTemplate)>) {
+        self.revision = self.revision.wrapping_add(1);
+        source.frame_seq = self.revision;
+        let seed = template.zip(source.target).map(|((track_id, template), target)| {
+            TrackingSeed { track_id, source, template, target }
+        });
+        let same_track = seed.zip(self.seed).is_some_and(|(a, b)| a.track_id == b.track_id);
+        if !same_track {
+            self.last_match = None;
+        }
+        if !same_track || self.latest.is_none_or(|found| found.sampled_at <= source.sampled_at) {
+            self.latest = Some(source);
+        }
+        self.seed = seed;
     }
 
-    fn publish_tracking(&mut self, seed: TrackingSeed, result: SharedSnapshot) -> bool {
+    fn publish_tracking(&mut self, seed: TrackingSeed, result: TrackedFrame) -> bool {
         if self.seed.is_some_and(|current| current.source.frame_seq == seed.source.frame_seq)
             && self.latest.is_none_or(|current| current.sampled_at < result.sampled_at)
         {
-            self.publish(result);
+            self.last_match = Some(result);
+            self.publish(SharedSnapshot {
+                frame_seq: 0,
+                sampled_at: result.sampled_at,
+                sent_at_sample: result.sent_at_sample,
+                target: Some(result.target),
+            });
             return true;
         }
         false
@@ -497,15 +536,13 @@ fn main() {
                 Ok(Some(meta)) => {
                     let gate = rx_makcu.gate();
                     if let Some(opened_at) = gate.opened_at {
-                        let tracking = rx_shared.lock().ok().and_then(|vision| vision.seed.map(|seed| (seed, vision.latest)));
+                        let tracking = rx_shared.lock().ok().and_then(|vision| vision.seed.map(|seed| (seed, vision.last_match)));
                         if let Some((seed, previous)) = tracking && seed.source.sampled_at >= opened_at {
                             let sampled_at = meta.estimated_sample_time();
                             let sent_at_sample = rx_makcu.sent_at(sampled_at);
-                            if let Some(target) = seed.follow(&rx_buf, side, sampled_at, sent_at_sample, previous)
+                            if let Some(result) = seed.follow(&rx_buf, side, sampled_at, sent_at_sample, previous)
                                 && let Ok(mut vision) = rx_shared.lock()
-                                && vision.publish_tracking(seed, SharedSnapshot {
-                                    frame_seq: 0, sampled_at, sent_at_sample, target: Some(target),
-                                })
+                                && vision.publish_tracking(seed, result)
                             {
                                 rx_telemetry.record_interframe();
                             }
@@ -727,7 +764,7 @@ fn main() {
 
         let target = aim.map(ObservationTarget::from);
         let template = aim.filter(|_| i_us >= 35_000)
-            .and_then(|aim| HeadTemplate::new(&rgb, side, aim.head?));
+            .and_then(|aim| Some((aim.track_id, HeadTemplate::new(&rgb, side, aim.head?)?)));
         let snap = SharedSnapshot {
             frame_seq: 0,
             sampled_at,

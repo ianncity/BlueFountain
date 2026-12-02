@@ -648,7 +648,8 @@ mod tests {
         let source = vision.publish(SharedSnapshot {
             frame_seq: 0, sampled_at: start, sent_at_sample: sent, target: Some(target),
         });
-        let seed = TrackingSeed { source, template, target };
+        let seed = TrackingSeed { track_id: 1, source, template, target };
+        vision.seed = Some(seed);
         let mut frames = ControlFrames::default();
         for (frame_ms, dx, dy) in [(132, -13, 8), (165, -5, 3)] {
             let mut shifted = vec![0; rgb.len()];
@@ -660,19 +661,22 @@ mod tests {
                 }
             }
             let sampled_at = start + Duration::from_millis(frame_ms);
-            let traced = seed.follow(&shifted, SIDE, sampled_at, sent, vision.latest).expect("reacquire recorded head");
-            assert!(traced.error_px.dist(Point::new(80.0 + dx as f32, -43.0 + dy as f32)) <= 1.0);
-            assert_eq!(traced.velocity_px_s.x.is_sign_positive(), frame_ms == 165);
-            vision.publish(SharedSnapshot { frame_seq: 0, sampled_at, sent_at_sample: sent, target: Some(traced) });
+            let traced = seed.follow(&shifted, SIDE, sampled_at, sent, vision.last_match).expect("reacquire recorded head");
+            assert!(traced.target.error_px.dist(Point::new(80.0 + dx as f32, -43.0 + dy as f32)) <= 1.0);
+            assert_eq!(traced.target.velocity_px_s.x.is_sign_positive(), frame_ms == 165);
+            assert!(vision.publish_tracking(seed, traced));
             let received_at = sampled_at + Duration::from_millis(8);
             let update = frames.update(vision.latest, received_at);
             assert!(matches!(update, ControlUpdate::Observe(_, _, age) if age == Duration::from_millis(8)));
             assert!(matches!(frames.update(Some(source), received_at), ControlUpdate::Keep));
         }
-        let expired = start + Duration::from_millis(181);
-        assert!(seed.follow(&rgb, SIDE, expired, sent, vision.latest).is_none());
+        let continued = start + Duration::from_millis(198);
+        assert!(seed.follow(&rgb, SIDE, continued, sent, vision.last_match).is_some());
+        assert!(seed.follow(&rgb, SIDE, continued, sent, None).is_none());
+        let expired = start + Duration::from_millis(241);
+        assert!(seed.follow(&rgb, SIDE, expired, sent, vision.last_match).is_none());
         let fresh = start + Duration::from_millis(145);
-        assert!(seed.follow(&vec![128; rgb.len()], SIDE, fresh, sent, vision.latest).is_none());
+        assert!(seed.follow(&vec![128; rgb.len()], SIDE, fresh, sent, vision.last_match).is_none());
 
         let mut ambiguous = vec![128; rgb.len()];
         for y in 308..=342 {
@@ -683,6 +687,16 @@ mod tests {
             }
         }
         assert!(template.match_near(&ambiguous, SIDE, head.center(), 30).is_none());
+
+        let previous_match = vision.last_match.unwrap();
+        let new_detection = SharedSnapshot { sampled_at: start + Duration::from_millis(83), ..source };
+        vision.publish_detection(new_detection, Some((1, template)));
+        assert_eq!(vision.latest.unwrap().sampled_at, previous_match.sampled_at);
+        assert_eq!(vision.last_match.unwrap().sampled_at, previous_match.sampled_at);
+        assert!(!vision.publish_tracking(seed, previous_match));
+        vision.publish_detection(new_detection, Some((2, template)));
+        assert!(vision.last_match.is_none());
+        assert!(!vision.publish_tracking(seed, previous_match));
     }
 
     #[test]
@@ -757,7 +771,7 @@ mod tests {
                         );
                         let template = interframe.then(|| {
                             let head = render(&mut rgb, error_px);
-                            HeadTemplate::new(&rgb, SIDE, head).unwrap()
+                            (1, HeadTemplate::new(&rgb, SIDE, head).unwrap())
                         });
                         vision.publish_detection(SharedSnapshot {
                             frame_seq: 0,
@@ -779,13 +793,8 @@ mod tests {
                         let (x, y) = history[sampled];
                         render(&mut rgb, relative(sampled, (x, y)));
                         let sent_at_sample = SentCounts::from_xy(x, y);
-                        if let Some(target) = seed.follow(&rgb, SIDE, time(sampled), sent_at_sample, vision.latest)
-                            && vision.publish_tracking(seed, SharedSnapshot {
-                                frame_seq: 0,
-                                sampled_at: time(sampled),
-                                sent_at_sample,
-                                target: Some(target),
-                            })
+                        if let Some(result) = seed.follow(&rgb, SIDE, time(sampled), sent_at_sample, vision.last_match)
+                            && vision.publish_tracking(seed, result)
                         {
                             interframe_observations += 1;
                         }
@@ -811,9 +820,9 @@ mod tests {
             let (detector_only, _) = simulate(false);
             let (with_interframe, observations) = simulate(true);
             eprintln!("seed {seed}: p95 {detector_only:.1}px -> {with_interframe:.1}px with {observations} fresh visual updates");
-            assert!(observations >= 30, "only {observations} fresh visual updates");
+            assert!(observations >= 54, "only {observations} fresh visual updates");
             assert!(with_interframe < detector_only * 0.75);
-            assert!(with_interframe <= 25.0, "p95 tracking error is {with_interframe:.1}px");
+            assert!(with_interframe <= 14.0, "p95 tracking error is {with_interframe:.1}px");
         }
     }
 
