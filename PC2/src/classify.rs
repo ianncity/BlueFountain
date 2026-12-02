@@ -32,6 +32,8 @@ pub const TOTAL_CLASSES: usize = 6;
 
 const MAX_DETECTIONS: usize = 300;
 const VISION_BUDGET_US: u64 = 28_000;
+const CPU_SPIN_US: &str = "50";
+const CPU_CORE_RESERVE_MARGIN_US: u64 = 1_500;
 #[cfg(not(windows))]
 const CPU_INT8_REQUIRED_PERCENT: u64 = 90;
 const NMS_IOU_THRESHOLD: f32 = 0.70;
@@ -442,6 +444,66 @@ fn warmup_and_measure_us(
     Ok(samples[5])
 }
 
+fn build_builtin_cpu_session(
+    env: &Environment,
+    model_path: &Path,
+    threads: usize,
+    bounded_spin: bool,
+) -> Result<Session, String> {
+    let mut builder = build_base_session(env, threads)?;
+    if bounded_spin {
+        builder = builder.with_intra_op_spinning(true).map_err(|e| format!("{e}"))?
+            .with_config_entry("session.intra_op.spin_duration_us", CPU_SPIN_US).map_err(|e| format!("{e}"))?
+            .with_config_entry("session.intra_op.spin_backoff_max", "8").map_err(|e| format!("{e}"))?;
+    }
+    builder.commit_from_file(model_path).map_err(|e| format!("load {}: {e}", model_path.display()))
+}
+
+fn probe_builtin_cpu(
+    env: &Environment,
+    model_path: &Path,
+    side: usize,
+    cfg: &DetectionConfig,
+    conditioning: &ConditioningConfig,
+    warmup: &[u8],
+) -> Result<(u64, Detector), String> {
+    let full_threads = cpu_infer_threads(cfg);
+    let session = build_builtin_cpu_session(env, model_path, full_threads, false)?;
+    let mut best = make_detector(session, "CPU", String::new(), side, cfg);
+    let mut best_us = warmup_and_measure_us(&mut best, warmup, 2, cfg, conditioning)?;
+    let mut best_label = format!("CPU({full_threads}T)");
+    let mut timings = vec![format!("{best_label} {:.1}ms", best_us as f64 / 1000.0)];
+    let reserve_core = full_threads == 4 && cfg.infer_threads < full_threads;
+    for threads in [full_threads, full_threads.saturating_sub(1)]
+        .into_iter().take(1 + usize::from(reserve_core))
+    {
+        let label = format!("CPU({threads}T spin{CPU_SPIN_US}us)");
+        let result = build_builtin_cpu_session(env, model_path, threads, true).and_then(|session| {
+            let mut detector = make_detector(session, "CPU", String::new(), side, cfg);
+            let us = warmup_and_measure_us(&mut detector, warmup, 2, cfg, conditioning)?;
+            Ok((us, detector))
+        });
+        match result {
+            Ok((us, detector)) => {
+                timings.push(format!("{label} {:.1}ms", us as f64 / 1000.0));
+                if prefer_cpu_probe(us, best_us, threads < full_threads) {
+                    best = detector;
+                    best_us = us;
+                    best_label = label;
+                }
+            }
+            Err(err) => timings.push(format!("{label} failed: {err}")),
+        }
+    }
+    best.probe_note = format!("{} | selected {best_label}", timings.join(" | "));
+    Ok((best_us, best))
+}
+
+fn prefer_cpu_probe(candidate_us: u64, best_us: u64, reserves_core: bool) -> bool {
+    candidate_us < best_us
+        || (reserves_core && candidate_us <= VISION_BUDGET_US && candidate_us <= best_us + CPU_CORE_RESERVE_MARGIN_US)
+}
+
 #[cfg(not(windows))]
 fn ov_cache_path() -> String {
     std::env::current_exe()
@@ -653,12 +715,8 @@ fn open_best_linux_detector(
         }
     }
 
-    let cpu_sess = build_base_session(env, cpu_threads)?
-        .commit_from_file(model_path)
-        .map_err(|e| format!("load {}: {e}", model_path.display()))?;
-    let mut cpu_det = make_detector(cpu_sess, "CPU", String::new(), side, cfg);
-    let cpu_us = warmup_and_measure_us(&mut cpu_det, &warmup, 2, cfg, conditioning)?;
-    notes.push(format!("CPU({cpu_threads}T) {:.1}ms", cpu_us as f64 / 1000.0));
+    let (cpu_us, cpu_det) = probe_builtin_cpu(env, model_path, side, cfg, conditioning, &warmup)?;
+    notes.push(cpu_det.probe_note().to_owned());
     consider(cpu_us, cpu_det);
 
     let (win_us, mut win_det) =
@@ -735,15 +793,7 @@ impl Detector {
                     Err(e) => last_err = e,
                 }
             }
-            let cpu = (|| {
-                let threads = cpu_infer_threads(cfg);
-                let mut builder = build_base_session(env, threads)?;
-                let session = builder.commit_from_file(model_path)
-                    .map_err(|e| format!("load {}: {e}", model_path.display()))?;
-                let mut det = make_detector(session, "CPU", format!("CPU({threads}T)"), side, cfg);
-                let elapsed = warmup_and_measure_us(&mut det, &warmup, 2, cfg, conditioning)?;
-                Ok::<_, String>((elapsed, det))
-            })();
+            let cpu = probe_builtin_cpu(env, model_path, side, cfg, conditioning, &warmup);
             match (chosen, cpu) {
                 (Some(gpu), Ok(cpu)) if cpu.0 < gpu.0 => Ok(cpu),
                 (Some(gpu), _) => Ok(gpu),
@@ -1226,6 +1276,49 @@ mod tests {
             box_: Rect { x, y, w, h },
             score,
         }
+    }
+
+    #[test]
+    fn cpu_probe_reserves_a_core_only_within_the_latency_budget_and_margin() {
+        assert!(prefer_cpu_probe(24_500, 23_000, true));
+        assert!(!prefer_cpu_probe(24_501, 23_000, true));
+        assert!(!prefer_cpu_probe(28_001, 27_500, true));
+        assert!(!prefer_cpu_probe(23_001, 23_000, false));
+        assert!(prefer_cpu_probe(31_900, 32_000, false));
+    }
+
+    #[test]
+    #[ignore = "loads the same bundled detector with both CPU thread policies"]
+    fn bounded_cpu_spin_preserves_full_resolution_outputs() {
+        let model = Path::new(env!("CARGO_MANIFEST_DIR")).join("model/detector_640.onnx");
+        let env = ort_env().unwrap();
+        let mut standard = build_builtin_cpu_session(env, &model, 4, false).unwrap();
+        let mut tuned = build_builtin_cpu_session(env, &model, 3, true).unwrap();
+        assert_eq!(inspect_model_io(&standard, 736), (640, false, false));
+        assert_eq!(inspect_model_io(&tuned, 736), (640, false, false));
+        let input: Vec<f32> = (0..3 * 640 * 640).map(|i| (i % 251) as f32 / 250.0).collect();
+        let run = |session: &mut Session| {
+            let tensor = TensorRef::from_array_view(([1usize, 3, 640, 640], input.as_slice())).unwrap();
+            let outputs = session.run(ort::inputs![tensor]).unwrap();
+            let (shape, values) = outputs[0].try_extract_tensor::<f32>().unwrap();
+            (shape.to_vec(), values.to_vec())
+        };
+        let (standard_shape, standard_values) = run(&mut standard);
+        let (tuned_shape, tuned_values) = run(&mut tuned);
+        assert_eq!(standard_shape, tuned_shape);
+        assert_eq!(standard_shape.len(), 3);
+        assert_eq!(standard_shape[0], 1);
+        assert_eq!(standard_shape[1], (4 + TOTAL_CLASSES) as i64);
+        let (mut max_box_delta, mut max_score_delta) = (0.0f32, 0.0f32);
+        let box_values = 4 * standard_shape[2] as usize;
+        for (i, (&a, &b)) in standard_values.iter().zip(&tuned_values).enumerate() {
+            assert!(a.is_finite() && b.is_finite());
+            let max_delta = if i < box_values { &mut max_box_delta } else { &mut max_score_delta };
+            *max_delta = max_delta.max((a - b).abs());
+        }
+        // Different thread counts can change the accumulation order on some CPUs.
+        assert!(max_box_delta <= 0.01, "box delta {max_box_delta}px");
+        assert!(max_score_delta <= 0.000_01, "score delta {max_score_delta}");
     }
 
     #[test]
