@@ -642,6 +642,7 @@ mod tests {
                     frame_seq: ms / 33,
                     sampled_at: now - Duration::from_millis(210),
                     sent_at_sample: SentCounts::default(),
+                    invalidate: false,
                     target: (ms % 66 == 0 && ms < 180).then(|| ObservationTarget {
                         error_px: Point::new(160.0 - x as f32 / 1.5, 0.0),
                         counts_per_px: Point::new(1.5, 1.5),

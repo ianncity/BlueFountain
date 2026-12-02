@@ -27,7 +27,7 @@ use config::Config;
 use curve::{CurveSession, ObservationTarget};
 use diag::{StaticInfo, Telemetry};
 use grade::GradeWorkspace;
-use interframe::HeadTemplate;
+use interframe::{CameraReference, PatchTemplate};
 use makcu_out::{MakcuBridge, SentCounts};
 use memory::TemporalMemory;
 use net::{ReceivedMeta, UdpFrameReceiver};
@@ -120,13 +120,15 @@ struct SharedSnapshot {
     sampled_at: Instant,
     sent_at_sample: SentCounts,
     target: Option<ObservationTarget>,
+    invalidate: bool,
 }
 
 #[derive(Clone, Copy)]
 struct TrackingSeed {
     track_id: u64,
     source: SharedSnapshot,
-    template: HeadTemplate,
+    template: PatchTemplate,
+    camera: CameraReference,
     target: ObservationTarget,
 }
 
@@ -135,6 +137,7 @@ struct TrackedFrame {
     sampled_at: Instant,
     sent_at_sample: SentCounts,
     center: Point,
+    camera: CameraReference,
     target: ObservationTarget,
 }
 
@@ -146,6 +149,7 @@ impl TrackingSeed {
         sampled_at: Instant,
         sent: SentCounts,
         previous: Option<TrackedFrame>,
+        firing_since: Option<Instant>,
     ) -> Option<TrackedFrame> {
         let age = sampled_at.checked_duration_since(self.source.sampled_at)?;
         let previous = previous.filter(|frame| {
@@ -161,29 +165,46 @@ impl TrackingSeed {
             sampled_at: self.source.sampled_at,
             sent_at_sample: self.source.sent_at_sample,
             center: self.template.center,
+            camera: self.camera,
             target: self.target,
         });
         let dt = sampled_at.duration_since(previous.sampled_at).as_secs_f32().max(0.008);
         let (dx, dy) = sent.since(previous.sent_at_sample);
-        let camera = Point::new(dx as f32 / self.target.counts_per_px.x, dy as f32 / self.target.counts_per_px.y);
+        let commanded_pan = Point::new(-dx as f32 / self.target.counts_per_px.x, -dy as f32 / self.target.counts_per_px.y);
         let center = self.template.center;
         let last_center = previous.center;
         let velocity = previous.target.velocity_px_s;
-        let predicted = Point::new(last_center.x - camera.x + velocity.x * dt,
-            last_center.y - camera.y + velocity.y * dt);
+        let firing_since = firing_since.filter(|&started| started <= sampled_at);
+        let firing_dt = firing_since.map_or(0.0, |started| {
+            sampled_at.duration_since(started.max(previous.sampled_at)).as_secs_f32()
+        });
+        let mut recoil = firing_since.filter(|&started| started <= previous.sampled_at)
+            .map_or(0.0, |_| previous.target.firing_drift_px_s);
+        let predicted_pan = Point::new(commanded_pan.x, commanded_pan.y + recoil * firing_dt);
+        let camera_radius = (7.0 + 125.0 * dt).min(28.0).round() as i32;
+        let measured_pan = previous.camera.displacement(rgb, side, predicted_pan, camera_radius);
+        if firing_dt >= 0.008 && let Some(measured) = measured_pan {
+            let drift = ((measured.y - commanded_pan.y) / firing_dt).clamp(-320.0, 320.0);
+            recoil = if recoil * drift < 0.0 { 0.0 } else { 0.55 * recoil + 0.45 * drift };
+        }
+        let pan = measured_pan.unwrap_or(predicted_pan);
+        let predicted = Point::new(last_center.x + pan.x + velocity.x * dt,
+            last_center.y + pan.y + velocity.y * dt);
         let radius = (8.0 + 180.0 * dt).min(36.0).round() as i32;
         let point = self.template.match_near(rgb, side, predicted, radius)?;
         let shift = Point::new(point.x - center.x.round(), point.y - center.y.round());
         let error_px = Point::new(self.target.error_px.x + shift.x, self.target.error_px.y + shift.y);
-        let vx = (point.x - last_center.x + camera.x) / dt;
-        let vy = (point.y - last_center.y + camera.y) / dt;
+        let vx = (point.x - last_center.x - pan.x) / dt;
+        let vy = (point.y - last_center.y - pan.y) / dt;
         Some(TrackedFrame {
             sampled_at,
             sent_at_sample: sent,
             center: point,
+            camera: CameraReference::new(rgb, side, point),
             target: ObservationTarget {
                 error_px,
                 velocity_px_s: Point::new(vx.clamp(-450.0, 450.0), vy.clamp(-450.0, 450.0)),
+                firing_drift_px_s: recoil,
                 ..self.target
             }
         })
@@ -206,11 +227,11 @@ impl SharedVision {
         result
     }
 
-    fn publish_detection(&mut self, mut source: SharedSnapshot, template: Option<(u64, HeadTemplate)>) {
+    fn publish_detection(&mut self, mut source: SharedSnapshot, template: Option<(u64, PatchTemplate, CameraReference)>) {
         self.revision = self.revision.wrapping_add(1);
         source.frame_seq = self.revision;
-        let seed = template.zip(source.target).map(|((track_id, template), target)| {
-            TrackingSeed { track_id, source, template, target }
+        let seed = template.zip(source.target).map(|((track_id, template, camera), target)| {
+            TrackingSeed { track_id, source, template, camera, target }
         });
         let same_track = seed.zip(self.seed).is_some_and(|(a, b)| a.track_id == b.track_id);
         if !same_track {
@@ -220,6 +241,14 @@ impl SharedVision {
             self.latest = Some(source);
         }
         self.seed = seed;
+    }
+
+    fn has_recent_match_for(&self, track_id: u64, missed_at: Instant, now: Instant) -> bool {
+        self.seed.is_some_and(|seed| seed.track_id == track_id)
+            && self.last_match.is_some_and(|matched| {
+                matched.sampled_at > missed_at
+                    && now.saturating_duration_since(matched.sampled_at) <= Duration::from_millis(50)
+            })
     }
 
     fn publish_tracking(&mut self, seed: TrackingSeed, result: TrackedFrame) -> bool {
@@ -232,6 +261,7 @@ impl SharedVision {
                 sampled_at: result.sampled_at,
                 sent_at_sample: result.sent_at_sample,
                 target: Some(result.target),
+                invalidate: false,
             });
             return true;
         }
@@ -262,6 +292,11 @@ impl ControlFrames {
             self.last_seq = Some(snap.frame_seq);
             let age = now.saturating_duration_since(snap.sampled_at);
             if age <= MAX_OBSERVATION_AGE {
+                if snap.invalidate {
+                    self.last_target_times = None;
+                    self.missed_frames = 0;
+                    return ControlUpdate::Clear;
+                }
                 if let Some(target) = snap.target {
                     if self.last_target_times.is_some_and(|(at, _)| snap.sampled_at < at) {
                         return ControlUpdate::Keep;
@@ -306,6 +341,7 @@ mod control_frame_tests {
             frame_seq: 1,
             sampled_at: opened_at - Duration::from_millis(1),
             sent_at_sample: SentCounts::default(),
+            invalidate: false,
             target: Some(ObservationTarget {
                 error_px: Point::new(75.0, -20.0),
                 counts_per_px: Point::new(2.0, 2.0),
@@ -343,6 +379,7 @@ mod control_frame_tests {
             frame_seq: 1,
             sampled_at: now - Duration::from_millis(241),
             sent_at_sample: SentCounts::default(),
+            invalidate: false,
             target: Some(ObservationTarget {
                 error_px: Point::new(100.0, 0.0),
                 counts_per_px: Point::new(1.5, 1.5),
@@ -358,6 +395,11 @@ mod control_frame_tests {
             ..snapshot
         };
         assert!(matches!(frames.update(Some(new_snapshot), now), ControlUpdate::Observe(..)));
+        let mut explicit_loss = ControlFrames::default();
+        assert!(matches!(explicit_loss.update(Some(new_snapshot), now), ControlUpdate::Observe(..)));
+        let decoy = SharedSnapshot { frame_seq: 3, target: None, invalidate: true, ..new_snapshot };
+        assert!(matches!(explicit_loss.update(Some(decoy), now), ControlUpdate::Clear));
+        assert!(matches!(explicit_loss.update(Some(decoy), now), ControlUpdate::Keep));
         assert!(matches!(
             frames.update(Some(new_snapshot), now + Duration::from_millis(109)),
             ControlUpdate::Keep
@@ -540,7 +582,8 @@ fn main() {
                         if let Some((seed, previous)) = tracking && seed.source.sampled_at >= opened_at {
                             let sampled_at = meta.estimated_sample_time();
                             let sent_at_sample = rx_makcu.sent_at(sampled_at);
-                            if let Some(result) = seed.follow(&rx_buf, side, sampled_at, sent_at_sample, previous)
+                            if let Some(result) = seed.follow(&rx_buf, side, sampled_at, sent_at_sample,
+                                previous, rx_makcu.firing_started_at())
                                 && let Ok(mut vision) = rx_shared.lock()
                                 && vision.publish_tracking(seed, result)
                             {
@@ -763,15 +806,24 @@ fn main() {
         );
 
         let target = aim.map(ObservationTarget::from);
+        let confirmed_decoy = aim.is_none() && detector.reports_confirmed_decoy();
         let template = aim.filter(|_| i_us >= 35_000)
-            .and_then(|aim| Some((aim.track_id, HeadTemplate::new(&rgb, side, aim.head?)?)));
+            .and_then(|aim| {
+                let template = PatchTemplate::new(&rgb, side, aim.head?)?;
+                let camera = CameraReference::new(&rgb, side, template.center);
+                Some((aim.track_id, template, camera))
+            });
         let snap = SharedSnapshot {
             frame_seq: 0,
             sampled_at,
             sent_at_sample,
             target,
+            invalidate: confirmed_decoy,
         };
-        if let Ok(mut guard) = shared.lock() {
+        let reserved_track = if aim.is_none() && !confirmed_decoy { memory.active_track_id() } else { None };
+        if let Ok(mut guard) = shared.lock()
+            && !reserved_track.is_some_and(|id| guard.has_recent_match_for(id, sampled_at, Instant::now()))
+        {
             guard.publish_detection(snap, template);
         }
 

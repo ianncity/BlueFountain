@@ -6,17 +6,17 @@ const PATCH_SIDE: i32 = 9;
 const PATCH_SAMPLES: usize = (PATCH_SIDE * PATCH_SIDE) as usize;
 
 #[derive(Clone, Copy)]
-pub struct HeadTemplate {
+pub struct PatchTemplate {
     pub center: Point,
     spacing: i32,
     patch: [i32; PATCH_SAMPLES],
     energy: i32,
 }
 
-impl HeadTemplate {
-    pub fn new(rgb: &[u8], side: usize, head: Rect) -> Option<Self> {
-        let center = head.center();
-        let spacing = (head.w.min(head.h) / PATCH_SIDE as f32).round().clamp(1.0, 4.0) as i32;
+impl PatchTemplate {
+    pub fn new(rgb: &[u8], side: usize, rect: Rect) -> Option<Self> {
+        let center = rect.center();
+        let spacing = (rect.w.min(rect.h) / PATCH_SIDE as f32).round().clamp(1.0, 4.0) as i32;
         let x = center.x.round() as i32;
         let y = center.y.round() as i32;
         let edge = spacing * (PATCH_SIDE / 2);
@@ -84,6 +84,64 @@ impl HeadTemplate {
             squares += difference * difference;
         }
         squares - sum * sum / PATCH_SAMPLES as i32
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+pub struct CameraReference {
+    patches: [Option<PatchTemplate>; 3],
+}
+
+impl CameraReference {
+    pub fn new(rgb: &[u8], side: usize, target: Point) -> Self {
+        let side_f = side as f32;
+        let mut candidates = [
+            (0.15, 0.18), (0.33, 0.18), (0.58, 0.18), (0.82, 0.18),
+            (0.15, 0.32), (0.33, 0.32), (0.58, 0.32), (0.82, 0.32),
+            (0.15, 0.47), (0.33, 0.47), (0.58, 0.47), (0.82, 0.47),
+        ].map(|(x, y)| {
+            let center = Point::new(side_f * x, side_f * y);
+            if center.dist(target) < 80.0 {
+                return None;
+            }
+            PatchTemplate::new(rgb, side, Rect { x: center.x - 18.0, y: center.y - 18.0, w: 36.0, h: 36.0 })
+        });
+        candidates.sort_unstable_by_key(|patch| std::cmp::Reverse(patch.map_or(0, |p| p.energy)));
+        let mut patches: [Option<PatchTemplate>; 3] = [None; 3];
+        let mut len = 0;
+        for patch in candidates.into_iter().flatten() {
+            if patches.iter().flatten().all(|p| p.center.dist(patch.center) >= 90.0) {
+                patches[len] = Some(patch);
+                len += 1;
+                if len == patches.len() {
+                    break;
+                }
+            }
+        }
+        Self { patches }
+    }
+
+    pub fn displacement(&self, rgb: &[u8], side: usize, predicted: Point, radius: i32) -> Option<Point> {
+        let deltas = self.patches.map(|patch| {
+            let patch = patch?;
+            let origin = patch.center;
+            let near = Point::new(origin.x + predicted.x, origin.y + predicted.y);
+            let actual = patch.match_near(rgb, side, near, radius)?;
+            Some(Point::new(actual.x - origin.x.round(), actual.y - origin.y.round()))
+        });
+        let mut closest = None;
+        let mut disagreement = 3.0;
+        for (i, &a) in deltas.iter().enumerate() {
+            let Some(a) = a else { continue; };
+            for &b in deltas[i + 1..].iter().flatten() {
+                let distance = a.dist(b);
+                if distance < disagreement {
+                    disagreement = distance;
+                    closest = Some(Point::new((a.x + b.x) * 0.5, (a.y + b.y) * 0.5));
+                }
+            }
+        }
+        closest
     }
 }
 

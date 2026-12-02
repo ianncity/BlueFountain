@@ -279,6 +279,10 @@ impl TemporalMemory {
         Point::new(self.cpp_x, self.cpp_y)
     }
 
+    pub fn active_track_id(&self) -> Option<u64> {
+        self.active_id
+    }
+
     pub fn reset_on_gate_release(&mut self) {
         for tr in &mut self.tracks {
             tr.reset_part_ramp();

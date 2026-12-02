@@ -169,11 +169,15 @@ impl MakcuBridge {
     /// True while left mouse button (firing/spraying) is physically pressed on the passthrough mouse.
     #[inline]
     pub fn is_firing(&self) -> bool {
-        self.firing_since.lock().unwrap().is_some()
+        self.firing_started_at().is_some()
+    }
+
+    pub fn firing_started_at(&self) -> Option<Instant> {
+        *self.firing_since.lock().unwrap()
     }
 
     pub fn firing_at_capture(&self, sampled_at: Instant) -> bool {
-        self.firing_since.lock().unwrap().is_some_and(|pressed_at| sampled_at >= pressed_at)
+        self.firing_started_at().is_some_and(|pressed_at| sampled_at >= pressed_at)
     }
 
     /// Queues relative motion for the next mouse report, even while the physical mouse is still.

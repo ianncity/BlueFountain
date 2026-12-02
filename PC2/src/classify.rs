@@ -821,6 +821,10 @@ impl Detector {
     pub fn current_threshold(&self) -> f32 {
         self.gate.current()
     }
+
+    pub fn reports_confirmed_decoy(&self) -> bool {
+        self.parts.iter().any(|p| p.kind == ALIBI && p.score >= ALIBI_CONTAINMENT_CONF)
+    }
 }
 
 #[inline(always)]
