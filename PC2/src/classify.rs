@@ -815,7 +815,6 @@ fn open_best_linux_detector(
     }
     notes.push(format!("selected {}", win_det.backend_name()));
     win_det.probe_note = notes.join(" | ");
-    eprintln!("Backend probe: {}", win_det.probe_note);
     Ok((win_us, win_det))
 }
 
@@ -904,12 +903,9 @@ impl Detector {
         self.backend
     }
 
+    #[cfg_attr(windows, cfg(test))]
     pub fn probe_note(&self) -> &str {
         &self.probe_note
-    }
-
-    pub fn current_threshold(&self) -> f32 {
-        self.gate.current()
     }
 }
 

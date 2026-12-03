@@ -12,32 +12,12 @@ use crate::types::Point;
 
 #[derive(Clone, Debug)]
 pub struct StaticInfo {
-    pub os_arch: &'static str,
     pub ep_backend: &'static str,
-    pub probe_note: String,
-    pub listen_addr: String,
     pub model_name: String,
     pub side: u32,
-    pub commitment_ms: u32,
+    pub listen_addr: String,
     pub makcu_port: String,
     pub gate_button: String,
-}
-
-impl StaticInfo {
-    pub fn os_label() -> &'static str {
-        #[cfg(windows)]
-        {
-            "Windows x64"
-        }
-        #[cfg(target_os = "linux")]
-        {
-            "Ubuntu/Linux x86_64"
-        }
-        #[cfg(not(any(windows, target_os = "linux")))]
-        {
-            std::env::consts::OS
-        }
-    }
 }
 
 /// Lock-free atomic metrics updated by RX, Vision, and 1 kHz Control threads.
@@ -45,34 +25,21 @@ pub struct Telemetry {
     started_at: Instant,
     rx_frames: AtomicU64,
     rx_bytes: AtomicU64,
-    rx_fec_recovered: AtomicU64,
     rx_incomplete_drops: AtomicU64,
     rx_decode_errors: AtomicU64,
     rx_queue_drops: AtomicU64,
-    rx_discoveries: AtomicU64,
-    last_seq: AtomicU64,
-    last_decode_us: AtomicU32,
-    last_payload_bytes: AtomicU32,
     src_width: AtomicU32,
     src_height: AtomicU32,
 
     infer_frames: AtomicU64,
     interframe_updates: AtomicU32,
-    frames_with_target: AtomicU64,
-    last_grade_us: AtomicU32,
     last_infer_us: AtomicU32,
-    last_loop_us: AtomicU32,
+    peak_infer_us: AtomicU32,
     last_frame_age_us: AtomicU32,
     peak_frame_age_us: AtomicU32,
-    peak_infer_us: AtomicU32,
-    bodies: AtomicU32,
-    heads: AtomicU32,
     track_id: AtomicU32,
-    conf_x100: AtomicU32,
     err_x_tenths: AtomicI32,
     err_y_tenths: AtomicI32,
-    cpp_x_milli: AtomicU32,
-    cpp_y_milli: AtomicU32,
 
     ctrl_ticks: AtomicU64,
     ctrl_dx_accum: AtomicI64,
@@ -89,33 +56,20 @@ impl Telemetry {
             started_at: Instant::now(),
             rx_frames: AtomicU64::new(0),
             rx_bytes: AtomicU64::new(0),
-            rx_fec_recovered: AtomicU64::new(0),
             rx_incomplete_drops: AtomicU64::new(0),
             rx_decode_errors: AtomicU64::new(0),
             rx_queue_drops: AtomicU64::new(0),
-            rx_discoveries: AtomicU64::new(0),
-            last_seq: AtomicU64::new(0),
-            last_decode_us: AtomicU32::new(0),
-            last_payload_bytes: AtomicU32::new(0),
             src_width: AtomicU32::new(0),
             src_height: AtomicU32::new(0),
             infer_frames: AtomicU64::new(0),
             interframe_updates: AtomicU32::new(0),
-            frames_with_target: AtomicU64::new(0),
-            last_grade_us: AtomicU32::new(0),
             last_infer_us: AtomicU32::new(0),
-            last_loop_us: AtomicU32::new(0),
+            peak_infer_us: AtomicU32::new(0),
             last_frame_age_us: AtomicU32::new(0),
             peak_frame_age_us: AtomicU32::new(0),
-            peak_infer_us: AtomicU32::new(0),
-            bodies: AtomicU32::new(0),
-            heads: AtomicU32::new(0),
             track_id: AtomicU32::new(0),
-            conf_x100: AtomicU32::new(0),
             err_x_tenths: AtomicI32::new(0),
             err_y_tenths: AtomicI32::new(0),
-            cpp_x_milli: AtomicU32::new(0),
-            cpp_y_milli: AtomicU32::new(0),
             ctrl_ticks: AtomicU64::new(0),
             ctrl_dx_accum: AtomicI64::new(0),
             ctrl_dy_accum: AtomicI64::new(0),
@@ -127,13 +81,6 @@ impl Telemetry {
     }
 
     pub fn record_net_counters(&self, c: NetCounters) {
-        if c.discoveries > 0 {
-            self.rx_discoveries.fetch_add(c.discoveries, Ordering::Relaxed);
-        }
-        if c.fec_recovered > 0 {
-            self.rx_fec_recovered
-                .fetch_add(c.fec_recovered, Ordering::Relaxed);
-        }
         if c.incomplete_drops > 0 {
             self.rx_incomplete_drops
                 .fetch_add(c.incomplete_drops, Ordering::Relaxed);
@@ -152,54 +99,31 @@ impl Telemetry {
         if queue_dropped {
             self.rx_queue_drops.fetch_add(1, Ordering::Relaxed);
         }
-        self.last_seq.store(meta.seq, Ordering::Relaxed);
-        self.last_decode_us.store(meta.decode_us, Ordering::Relaxed);
-        self.last_payload_bytes
-            .store(meta.payload_bytes, Ordering::Relaxed);
         self.src_width
             .store(meta.full_width as u32, Ordering::Relaxed);
         self.src_height
             .store(meta.full_height as u32, Ordering::Relaxed);
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub fn record_vision(
         &self,
-        grade_us: u32,
         infer_us: u32,
-        loop_us: u32,
         frame_age_us: u32,
-        conf: f32,
-        bodies: usize,
-        heads: usize,
         track_id: Option<u64>,
         err_px: Point,
-        cpp: Point,
     ) {
         self.infer_frames.fetch_add(1, Ordering::Relaxed);
-        if track_id.is_some() {
-            self.frames_with_target.fetch_add(1, Ordering::Relaxed);
-        }
-        self.last_grade_us.store(grade_us, Ordering::Relaxed);
         self.last_infer_us.store(infer_us, Ordering::Relaxed);
-        self.last_loop_us.store(loop_us, Ordering::Relaxed);
-        self.last_frame_age_us.store(frame_age_us, Ordering::Relaxed);
-        self.peak_frame_age_us.fetch_max(frame_age_us, Ordering::Relaxed);
         self.peak_infer_us.fetch_max(infer_us, Ordering::Relaxed);
-        self.bodies.store(bodies as u32, Ordering::Relaxed);
-        self.heads.store(heads as u32, Ordering::Relaxed);
+        self.last_frame_age_us.store(frame_age_us, Ordering::Relaxed);
+        self.peak_frame_age_us
+            .fetch_max(frame_age_us, Ordering::Relaxed);
         self.track_id
             .store(track_id.unwrap_or(0) as u32, Ordering::Relaxed);
-        self.conf_x100
-            .store((conf * 100.0).round().clamp(0.0, 999.0) as u32, Ordering::Relaxed);
         self.err_x_tenths
             .store((err_px.x * 10.0).round() as i32, Ordering::Relaxed);
         self.err_y_tenths
             .store((err_px.y * 10.0).round() as i32, Ordering::Relaxed);
-        self.cpp_x_milli
-            .store((cpp.x * 1000.0).round().clamp(0.0, 99_999.0) as u32, Ordering::Relaxed);
-        self.cpp_y_milli
-            .store((cpp.y * 1000.0).round().clamp(0.0, 99_999.0) as u32, Ordering::Relaxed);
     }
 
     pub fn record_control_tick(&self, firing: bool, connected: bool, dx: i32, dy: i32) {
@@ -232,22 +156,17 @@ impl Telemetry {
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct HostSample {
+    #[cfg_attr(not(test), allow(dead_code))]
     pub host_cpu_pct: f64,
     pub proc_cpu_pct: f64,
+    #[allow(dead_code)]
     pub host_ram_used_mib: f64,
+    #[cfg_attr(not(test), allow(dead_code))]
     pub host_ram_total_mib: f64,
+    #[cfg_attr(not(test), allow(dead_code))]
     pub proc_rss_mib: f64,
+    #[cfg_attr(not(test), allow(dead_code))]
     pub cores: usize,
-}
-
-impl HostSample {
-    pub fn host_ram_pct(&self) -> f64 {
-        if self.host_ram_total_mib > 0.0 {
-            (self.host_ram_used_mib / self.host_ram_total_mib * 100.0).clamp(0.0, 100.0)
-        } else {
-            0.0
-        }
-    }
 }
 
 #[cfg(windows)]
@@ -522,30 +441,20 @@ pub struct WindowMetrics {
     pub uptime_s: u64,
     pub rx_fps: f64,
     pub rx_mbps: f64,
-    pub decode_ms: f64,
     pub src_w: u32,
     pub src_h: u32,
-    pub fec_total: u64,
     pub net_drops: u64,
     pub queue_drops: u64,
-    pub discoveries: u64,
     pub model_fps: f64,
     pub interframe_hz: f64,
     pub infer_ms: f64,
     pub peak_infer_ms: f64,
-    pub grade_ms: f64,
-    pub loop_ms: f64,
     pub frame_age_ms: f64,
+    #[cfg_attr(not(test), allow(dead_code))]
     pub peak_frame_age_ms: f64,
-    pub conf: f32,
-    pub bodies: u32,
-    pub heads: u32,
     pub track_id: u32,
     pub err_x_px: f32,
     pub err_y_px: f32,
-    pub cpp_x: f32,
-    pub cpp_y: f32,
-    pub hit_pct: f64,
     pub ctrl_hz: f64,
     pub ctrl_dx: i64,
     pub ctrl_dy: i64,
@@ -560,7 +469,6 @@ pub struct TelemetryWindow {
     prev_rx_frames: u64,
     prev_rx_bytes: u64,
     prev_infer_frames: u64,
-    prev_target_frames: u64,
     prev_ctrl_ticks: u64,
     prev_dx: i64,
     prev_dy: i64,
@@ -573,7 +481,6 @@ impl TelemetryWindow {
             prev_rx_frames: t.rx_frames.load(Ordering::Relaxed),
             prev_rx_bytes: t.rx_bytes.load(Ordering::Relaxed),
             prev_infer_frames: t.infer_frames.load(Ordering::Relaxed),
-            prev_target_frames: t.frames_with_target.load(Ordering::Relaxed),
             prev_ctrl_ticks: t.ctrl_ticks.load(Ordering::Relaxed),
             prev_dx: t.ctrl_dx_accum.load(Ordering::Relaxed),
             prev_dy: t.ctrl_dy_accum.load(Ordering::Relaxed),
@@ -587,7 +494,6 @@ impl TelemetryWindow {
         let rx_frames = t.rx_frames.load(Ordering::Relaxed);
         let rx_bytes = t.rx_bytes.load(Ordering::Relaxed);
         let infer_frames = t.infer_frames.load(Ordering::Relaxed);
-        let target_frames = t.frames_with_target.load(Ordering::Relaxed);
         let ctrl_ticks = t.ctrl_ticks.load(Ordering::Relaxed);
         let cur_dx = t.ctrl_dx_accum.load(Ordering::Relaxed);
         let cur_dy = t.ctrl_dy_accum.load(Ordering::Relaxed);
@@ -595,7 +501,6 @@ impl TelemetryWindow {
         let d_rx = rx_frames.saturating_sub(self.prev_rx_frames);
         let d_bytes = rx_bytes.saturating_sub(self.prev_rx_bytes);
         let d_infer = infer_frames.saturating_sub(self.prev_infer_frames);
-        let d_tgt = target_frames.saturating_sub(self.prev_target_frames);
         let d_ctrl = ctrl_ticks.saturating_sub(self.prev_ctrl_ticks);
         let d_dx = cur_dx.saturating_sub(self.prev_dx);
         let d_dy = cur_dy.saturating_sub(self.prev_dy);
@@ -603,7 +508,6 @@ impl TelemetryWindow {
         self.prev_rx_frames = rx_frames;
         self.prev_rx_bytes = rx_bytes;
         self.prev_infer_frames = infer_frames;
-        self.prev_target_frames = target_frames;
         self.prev_ctrl_ticks = ctrl_ticks;
         self.prev_dx = cur_dx;
         self.prev_dy = cur_dy;
@@ -614,37 +518,22 @@ impl TelemetryWindow {
             uptime_s: now.saturating_duration_since(t.started_at).as_secs(),
             rx_fps: d_rx as f64 / dt,
             rx_mbps: (d_bytes as f64 * 8.0) / (dt * 1_000_000.0),
-            decode_ms: t.last_decode_us.load(Ordering::Relaxed) as f64 / 1000.0,
             src_w: t.src_width.load(Ordering::Relaxed),
             src_h: t.src_height.load(Ordering::Relaxed),
-            fec_total: t.rx_fec_recovered.load(Ordering::Relaxed),
             net_drops: t
                 .rx_incomplete_drops
                 .load(Ordering::Relaxed)
                 .saturating_add(t.rx_decode_errors.load(Ordering::Relaxed)),
             queue_drops: t.rx_queue_drops.load(Ordering::Relaxed),
-            discoveries: t.rx_discoveries.load(Ordering::Relaxed),
             model_fps: d_infer as f64 / dt,
             interframe_hz: f64::from(t.interframe_updates.swap(0, Ordering::Relaxed)) / dt,
             infer_ms: t.last_infer_us.load(Ordering::Relaxed) as f64 / 1000.0,
             peak_infer_ms: peak_infer_us as f64 / 1000.0,
-            grade_ms: t.last_grade_us.load(Ordering::Relaxed) as f64 / 1000.0,
-            loop_ms: t.last_loop_us.load(Ordering::Relaxed) as f64 / 1000.0,
             frame_age_ms: t.last_frame_age_us.load(Ordering::Relaxed) as f64 / 1000.0,
             peak_frame_age_ms: t.peak_frame_age_us.swap(0, Ordering::Relaxed) as f64 / 1000.0,
-            conf: t.conf_x100.load(Ordering::Relaxed) as f32 / 100.0,
-            bodies: t.bodies.load(Ordering::Relaxed),
-            heads: t.heads.load(Ordering::Relaxed),
             track_id: t.track_id.load(Ordering::Relaxed),
             err_x_px: t.err_x_tenths.load(Ordering::Relaxed) as f32 / 10.0,
             err_y_px: t.err_y_tenths.load(Ordering::Relaxed) as f32 / 10.0,
-            cpp_x: t.cpp_x_milli.load(Ordering::Relaxed) as f32 / 1000.0,
-            cpp_y: t.cpp_y_milli.load(Ordering::Relaxed) as f32 / 1000.0,
-            hit_pct: if d_infer > 0 {
-                (d_tgt as f64 / d_infer as f64) * 100.0
-            } else {
-                0.0
-            },
             ctrl_hz: d_ctrl as f64 / dt,
             ctrl_dx: d_dx,
             ctrl_dy: d_dy,
@@ -666,107 +555,117 @@ fn format_uptime(secs: u64) -> String {
     format!("{h:02}:{m:02}:{s:02}")
 }
 
-pub fn render_panel(info: &StaticInfo, host: &HostSample, m: &WindowMetrics) -> String {
-    let used_gib = host.host_ram_used_mib / 1024.0;
-    let total_gib = host.host_ram_total_mib / 1024.0;
-    let rx_state = if m.rx_fps > 0.0 { "LIVE" } else { "WAIT" };
-    let res_str = if m.src_w > 0 && m.src_h > 0 {
-        format!("{}x{}->{}", m.src_w, m.src_h, info.side)
-    } else {
-        format!("waiting->{}", info.side)
-    };
-    let tgt_str = if m.track_id > 0 {
-        format!("({:+.1},{:+.1})px", m.err_x_px, m.err_y_px)
-    } else {
-        "none".to_owned()
-    };
-    let makcu_state = if m.makcu_ok { "OK" } else { "RECONNECTING" };
-    let gate_state = if m.gate_held { "ON " } else { "OFF" };
-    let fire_state = if m.firing { "YES" } else { "no " };
+fn format_panel(info: &StaticInfo, host: &HostSample, m: &WindowMetrics, ansi: bool) -> String {
     let up = format_uptime(m.uptime_s);
-    let move_age = m.move_age_ms.map_or_else(|| "--".to_owned(), |ms| format!("{ms:.1}ms"));
+    let drops = m.net_drops.saturating_add(m.queue_drops);
 
-    format!(
-        "=== PC2 Diagnostics ===  Up {up}  [{os} | {ep}]\n\
-         -----------------------------------------------------------------------------\n\
-         System : CPU {hcpu:5.1}% (PC2 {pcpu:5.1}%, {cores}T) | RAM {used:.2}/{tot:.2} GiB ({rpct:4.1}%) | RSS {rss:.1} MiB\n\
-         Stream : {rx_state} {rfps:5.1} fps | {mbps:5.2} Mbps | Dec {dec:4.1}ms | {res_str} | FEC {fec} Drop {nd}/{qd} | BFD1 {disc}\n\
-         Model  : {mfps:5.1} fps | Infer {ims:5.1}ms (pk {pms:5.1}) | Grade {gms:4.1}ms | Loop {lms:5.1}ms | Conf {conf:.2}\n\
-         Frame  : Est. capture to result {age:5.1}ms (pk {peak_age:5.1}) | Before vision {before_vision:4.1}ms | To next move write {move_age}\n\
-         Track  : {tgt_str} | Bodies {bodies} Heads {heads} | CPP ({cx:.2},{cy:.2}) | Hit {hit:3.0}% | Interframe {interframe:.1} Hz\n\
-         MAKCU  : {makcu_state} ({port}) | Gate {gate_state} ({btn}) | Fire {fire_state} | Ctrl {chz:4.0} Hz d({dx:+},{dy:+})\n\
-         Probe  : {probe}\n\
-         -----------------------------------------------------------------------------\n\
-         Listen : {listen} | Model: {model} | Curve: {ms}ms | Ctrl+C to stop\n",
-        os = info.os_arch,
-        ep = info.ep_backend,
-        probe = info.probe_note,
-        hcpu = host.host_cpu_pct,
-        pcpu = host.proc_cpu_pct,
-        cores = host.cores,
-        used = used_gib,
-        tot = total_gib,
-        rpct = host.host_ram_pct(),
-        rss = host.proc_rss_mib,
-        rfps = m.rx_fps,
-        mbps = m.rx_mbps,
-        dec = m.decode_ms,
-        fec = m.fec_total,
-        nd = m.net_drops,
-        qd = m.queue_drops,
-        disc = m.discoveries,
+    let (b, dim, grn, ylw, red, cyn, rst) = if ansi {
+        ("\x1b[1m", "\x1b[2m", "\x1b[32m", "\x1b[33m", "\x1b[31m", "\x1b[36m", "\x1b[0m")
+    } else {
+        ("", "", "", "", "", "", "")
+    };
+    let dot = if !m.makcu_ok {
+        format!("{red}●{rst}")
+    } else if m.rx_fps > 0.0 {
+        format!("{grn}●{rst}")
+    } else {
+        format!("{ylw}●{rst}")
+    };
+
+    let mut rx_line = if m.rx_fps > 0.0 {
+        let res = if m.src_w > 0 && m.src_h > 0 {
+            format!("{}x{}->{}", m.src_w, m.src_h, info.side)
+        } else {
+            format!("{}px", info.side)
+        };
+        format!(
+            "{dim}rx{rst}      {grn}LIVE{rst}  {b}{rfps:5.1}{rst} fps {dim}·{rst} {mbps:4.1} Mb/s {dim}·{rst} {res}",
+            rfps = m.rx_fps,
+            mbps = m.rx_mbps,
+        )
+    } else {
+        format!("{dim}rx{rst}      {ylw}WAIT{rst}  {dim}{}{rst}", info.listen_addr)
+    };
+    if drops > 0 {
+        rx_line.push_str(&format!(" {dim}·{rst} {red}drop {}/{}{rst}", m.net_drops, m.queue_drops));
+    }
+
+    let mut vis_line = format!(
+        "{dim}vision{rst}  {mfps:5.1} fps {dim}·{rst} {ims:4.1}ms {dim}(pk {pms:.1}){rst} {dim}·{rst} {age:4.1}ms age",
         mfps = m.model_fps,
         ims = m.infer_ms,
         pms = m.peak_infer_ms,
-        gms = m.grade_ms,
-        lms = m.loop_ms,
         age = m.frame_age_ms,
-        peak_age = m.peak_frame_age_ms,
-        before_vision = (m.frame_age_ms - m.loop_ms).max(0.0),
-        conf = m.conf,
-        bodies = m.bodies,
-        heads = m.heads,
-        cx = m.cpp_x,
-        cy = m.cpp_y,
-        hit = m.hit_pct,
-        interframe = m.interframe_hz,
+    );
+    if let Some(move_ms) = m.move_age_ms {
+        vis_line.push_str(&format!(" {dim}->{rst} {move_ms:.1}ms move"));
+    }
+    if m.interframe_hz >= 0.5 {
+        vis_line.push_str(&format!(" {dim}· if {:.0}Hz{rst}", m.interframe_hz));
+    }
+
+    let tgt = if m.track_id > 0 {
+        format!("{cyn}({:+.1},{:+.1})px{rst}", m.err_x_px, m.err_y_px)
+    } else {
+        format!("{dim}idle{rst}")
+    };
+    let gate = if m.gate_held {
+        format!("{grn}ON{rst}")
+    } else {
+        format!("{dim}OFF{rst}")
+    };
+    let mut trk_line = format!("{dim}track{rst}   {tgt} {dim}·{rst} gate {gate}");
+    if m.firing {
+        trk_line.push_str(&format!(" {dim}·{rst} {ylw}FIRE{rst}"));
+    }
+    if !m.makcu_ok {
+        trk_line.push_str(&format!(" {dim}·{rst} {red}makcu LOST{rst}"));
+    } else {
+        trk_line.push_str(&format!(
+            " {dim}·{rst} ctrl {chz:4.0} Hz {dim}({dx:+},{dy:+}){rst}",
+            chz = m.ctrl_hz,
+            dx = m.ctrl_dx,
+            dy = m.ctrl_dy,
+        ));
+    }
+    trk_line.push_str(&format!(" {dim}· cpu {:.0}%{rst}", host.proc_cpu_pct));
+
+    format!(
+        "{dot} {b}pc2{rst}  {ep} {dim}·{rst} {model}  {dim}·{rst}  {listen}  {dim}·{rst}  {port} [{btn}]  {dim}·  {up}{rst}\n\
+         {rx_line}\n\
+         {vis_line}\n\
+         {trk_line}\n",
+        ep = info.ep_backend,
+        model = info.model_name,
+        listen = info.listen_addr,
         port = info.makcu_port,
         btn = info.gate_button,
-        chz = m.ctrl_hz,
-        dx = m.ctrl_dx,
-        dy = m.ctrl_dy,
-        listen = info.listen_addr,
-        model = info.model_name,
-        ms = info.commitment_ms,
     )
 }
 
-pub fn render_oneline(info: &StaticInfo, host: &HostSample, m: &WindowMetrics) -> String {
-    let tgt_str = if m.track_id > 0 {
-        "active"
+#[cfg(test)]
+pub fn render_panel(info: &StaticInfo, host: &HostSample, m: &WindowMetrics) -> String {
+    format_panel(info, host, m, false)
+}
+
+pub fn render_oneline(info: &StaticInfo, _host: &HostSample, m: &WindowMetrics) -> String {
+    let tgt = if m.track_id > 0 {
+        format!("({:+.1},{:+.1})px", m.err_x_px, m.err_y_px)
     } else {
-        "-"
+        "idle".to_owned()
     };
     format!(
-        "Stats | CPU {:.1}% (PC2 {:.1}%) | RAM {:.2}/{:.2} GiB (RSS {:.1} MiB) | RX {:.1} fps {:.2} Mbps | Model {:.1} fps ({:.1}ms {}) | frame age {:.1}ms (pk {:.1}) | bodies {} tgt {} | cpp ({:.2},{:.2}) | gate {} | makcu {}",
-        host.host_cpu_pct,
-        host.proc_cpu_pct,
-        host.host_ram_used_mib / 1024.0,
-        host.host_ram_total_mib / 1024.0,
-        host.proc_rss_mib,
+        "pc2 | {} ({}) | rx {:.1}fps {:.1}Mbps | vis {:.1}fps {:.1}ms age {:.1}ms | tgt {} | gate {} | makcu {}",
+        info.ep_backend,
+        info.model_name,
         m.rx_fps,
         m.rx_mbps,
         m.model_fps,
         m.infer_ms,
-        info.ep_backend,
         m.frame_age_ms,
-        m.peak_frame_age_ms,
-        m.bodies,
-        tgt_str,
-        m.cpp_x,
-        m.cpp_y,
+        tgt,
         if m.gate_held { "ON" } else { "OFF" },
-        if m.makcu_ok { "OK" } else { "RECONNECTING" },
+        if m.makcu_ok { "OK" } else { "LOST" },
     )
 }
 
@@ -793,7 +692,17 @@ impl Drop for CursorGuard {
     }
 }
 
-/// Spawns PC2-local terminal diagnostics thread rendering host/process CPU, RAM, and FPS telemetry.
+fn draw_tty(out: &mut impl Write, info: &StaticInfo, host: &HostSample, m: &WindowMetrics) {
+    let panel = format_panel(info, host, m, true);
+    let _ = write!(out, "\x1b[H");
+    for line in panel.lines() {
+        let _ = write!(out, "{line}\x1b[K\n");
+    }
+    let _ = write!(out, "\x1b[J");
+    let _ = out.flush();
+}
+
+/// Spawns PC2-local terminal diagnostics thread rendering a concise status HUD.
 pub fn spawn_dashboard(
     telemetry: Arc<Telemetry>,
     info: StaticInfo,
@@ -811,33 +720,33 @@ pub fn spawn_dashboard(
             Duration::from_millis(refresh_ms.max(5000))
         };
         let _cursor = CursorGuard::enter(tty);
+        if tty && enabled {
+            let m = window.snapshot(&telemetry, Instant::now());
+            let host = sampler.sample();
+            let mut out = std::io::stdout().lock();
+            draw_tty(&mut out, &info, &host, &m);
+        }
 
         while running.load(Ordering::Relaxed) {
             thread::sleep(interval);
             if !running.load(Ordering::Relaxed) {
                 break;
             }
+            if !enabled {
+                continue;
+            }
             let now = Instant::now();
             let m = window.snapshot(&telemetry, now);
             let host = sampler.sample();
 
-            if !enabled {
-                continue;
-            }
-
             let mut out = std::io::stdout().lock();
             if tty {
-                let panel = render_panel(&info, &host, &m);
-                let _ = write!(out, "\x1b[H");
-                for line in panel.lines() {
-                    let _ = write!(out, "{line}\x1b[K\n");
-                }
-                let _ = write!(out, "\x1b[J");
+                draw_tty(&mut out, &info, &host, &m);
             } else {
                 let line = render_oneline(&info, &host, &m);
                 let _ = writeln!(out, "{line}");
+                let _ = out.flush();
             }
-            let _ = out.flush();
         }
     })
 }
@@ -883,8 +792,10 @@ mod tests {
             };
             t.record_rx(&meta, NetCounters::default(), false);
             t.record_vision(
-                3100, 7200, 10_500, 52_000 - seq as u32 * 1000, 0.32, 2, 1,
-                Some(seq), Point::new(-4.5, 2.0), Point::new(1.5, 1.5),
+                7200,
+                52_000 - seq as u32 * 1000,
+                Some(seq),
+                Point::new(-4.5, 2.0),
             );
         }
 
@@ -900,16 +811,12 @@ mod tests {
         assert_eq!(m.peak_frame_age_ms, 51.0);
         assert_eq!(m.move_age_ms, Some(35.5));
         assert_eq!(w.snapshot(&t, after + Duration::from_secs(1)).move_age_ms, None);
-        assert!((m.hit_pct - 100.0).abs() < 0.01);
 
         let info = StaticInfo {
-            os_arch: "TestOS",
             ep_backend: "DirectML",
-            probe_note: "DirectML (test)".to_owned(),
-            listen_addr: "0.0.0.0:29736".to_owned(),
-            model_name: "model/detector_256.onnx".to_owned(),
+            model_name: "256px".to_owned(),
             side: 256,
-            commitment_ms: 16,
+            listen_addr: "0.0.0.0:29736".to_owned(),
             makcu_port: "COM4".to_owned(),
             gate_button: "right".to_owned(),
         };
@@ -922,8 +829,9 @@ mod tests {
             cores: 8,
         };
         let panel = render_panel(&info, &host, &m);
-        assert!(panel.contains("CPU  32.5% (PC2  12.0%, 8T)"));
-        assert!(panel.contains("Model  :  30.0 fps | Infer   7.2ms"));
-        assert!(panel.contains("To next move write 35.5ms"));
+        assert!(!panel.contains("==="));
+        assert!(panel.contains("rx      LIVE   30.0 fps · 18.0 Mb/s · 2560x1440->256"));
+        assert!(panel.contains("vision   30.0 fps ·  7.2ms (pk 7.2) · 22.0ms age -> 35.5ms move"));
+        assert!(panel.contains("track   (-4.5,+2.0)px · gate OFF"));
     }
 }

@@ -14,6 +14,7 @@ mod makcu_out;
 mod net;
 mod types;
 
+use std::io::IsTerminal;
 #[cfg(windows)]
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -612,12 +613,36 @@ fn replay_asset_dir() -> std::path::PathBuf {
 }
 
 fn fatal_exit(msg: &str) -> ! {
-    eprintln!("FATAL: {msg}");
-    thread::sleep(Duration::from_secs(4));
+    eprintln!("error: {msg}");
+    #[cfg(windows)]
+    thread::sleep(Duration::from_secs(3));
     std::process::exit(1);
 }
 
+fn handle_cli_args() -> bool {
+    for arg in std::env::args().skip(1) {
+        match arg.as_str() {
+            "-h" | "--help" => {
+                println!(
+                    "pc2_controller {}\n\nUsage: pc2_controller [--help | --version]\nConfig: pc2.toml",
+                    env!("CARGO_PKG_VERSION")
+                );
+                return false;
+            }
+            "-V" | "--version" => {
+                println!("pc2_controller {}", env!("CARGO_PKG_VERSION"));
+                return false;
+            }
+            other => fatal_exit(&format!("unknown option: {other} (try --help)")),
+        }
+    }
+    true
+}
+
 fn main() {
+    if !handle_cli_args() {
+        return;
+    }
     let (cfg, cfg_path) = Config::load();
     install_signal_handler();
     let _runtime_guard = LaptopRuntimeGuard::enter();
@@ -626,19 +651,20 @@ fn main() {
     let model_path = cfg.resolve_path(&cfg.detection.model_path, cfg_path.as_deref());
     let mut detector = match Detector::open(&model_path, cfg.network.side as usize, &cfg.detection, &cfg.conditioning) {
         Ok(d) => d,
-        Err(e) => fatal_exit(&format!("Detector init failed: {e}")),
+        Err(e) => fatal_exit(&format!("detector init failed: {e}")),
     };
 
     let ab_model = match CurveSession::load_model(cfg.curve.commitment_ms, cfg_path.as_deref()) {
         Ok(m) => m,
-        Err(e) => fatal_exit(&format!("ABCurves init failed: {e}")),
+        Err(e) => fatal_exit(&format!("abcurves init failed: {e}")),
     };
 
     let mut receiver = match UdpFrameReceiver::bind(&cfg.network.listen_addr, cfg.network.side) {
         Ok(r) => r,
-        Err(e) => fatal_exit(&format!("UDP bind {} failed: {e}", cfg.network.listen_addr)),
+        Err(e) => fatal_exit(&format!("udp bind {} failed: {e}", cfg.network.listen_addr)),
     };
 
+    let mut last_makcu_err = None;
     let makcu = loop {
         if !RUNNING.load(Ordering::Relaxed) {
             return;
@@ -646,7 +672,11 @@ fn main() {
         match MakcuBridge::connect(&cfg.makcu) {
             Ok(m) => break Arc::new(m),
             Err(e) => {
-                eprintln!("Waiting for MAKCU device ({e}); retrying in 2s...");
+                let msg = e.to_string();
+                if last_makcu_err.as_deref() != Some(msg.as_str()) {
+                    eprintln!("waiting for makcu: {msg}");
+                    last_makcu_err = Some(msg);
+                }
                 thread::sleep(Duration::from_secs(2));
             }
         }
@@ -654,27 +684,25 @@ fn main() {
 
     let telemetry = Arc::new(Telemetry::new());
     let static_info = StaticInfo {
-        os_arch: StaticInfo::os_label(),
         ep_backend: detector.backend_name(),
-        probe_note: detector.probe_note().to_owned(),
-        listen_addr: cfg.network.listen_addr.clone(),
         model_name: format!("{}px", detector.model_side()),
         side: cfg.network.side,
-        commitment_ms: cfg.curve.commitment_ms,
+        listen_addr: cfg.network.listen_addr.clone(),
         makcu_port: makcu.port_name().to_owned(),
         gate_button: cfg.makcu.gate_button.clone(),
     };
 
-    println!(
-        "PC2 active | {} | UDP {} | Model {} | ABCurves {}ms | MAKCU {} [{}] (gate: {}) | WakeLock ON",
-        detector.backend_name(),
-        cfg.network.listen_addr,
-        format_args!("{}px", detector.model_side()),
-        cfg.curve.commitment_ms,
-        makcu.port_name(),
-        makcu.summary(),
-        cfg.makcu.gate_button
-    );
+    let live_tty = cfg.diagnostics.enabled && std::io::stdout().is_terminal();
+    if !live_tty {
+        println!(
+            "pc2 ready · {} ({}px) · {} · {} [{}]",
+            detector.backend_name(),
+            detector.model_side(),
+            cfg.network.listen_addr,
+            makcu.port_name(),
+            cfg.makcu.gate_button
+        );
+    }
 
     let side = cfg.network.side as usize;
     let raw_bytes = side * side * 3;
@@ -873,24 +901,21 @@ fn main() {
         let Some(meta) = mailbox.take_swap(&mut rgb, Duration::from_millis(50)) else {
             continue;
         };
-        let frame_t0 = Instant::now();
         let sampled_at = meta.estimated_sample_time();
         let sent_at_sample = makcu.sent_at(sampled_at);
 
-        let t0 = Instant::now();
         if let Err(e) =
             detector.prepare_conditioned(&rgb, side, &cfg.conditioning, &mut grade_ws)
         {
-            eprintln!("Frame prep error: {e}");
+            eprintln!("error: frame prep: {e}");
             continue;
         }
-        let g_us = t0.elapsed().as_micros().min(u32::MAX as u128) as u32;
 
         let t1 = Instant::now();
         let dets = match detector.run_prepared() {
             Ok(d) => d,
             Err(e) => {
-                eprintln!("Inference error: {e}");
+                eprintln!("error: inference: {e}");
                 continue;
             }
         };
@@ -935,25 +960,19 @@ fn main() {
             }
         }
 
-        let loop_us = frame_t0.elapsed().as_micros().min(u32::MAX as u128) as u32;
         let frame_age_us = sampled_at.elapsed().as_micros().min(u32::MAX as u128) as u32;
-        let heads = dets.bodies.iter().filter(|b| b.head.is_some()).count();
         telemetry.record_vision(
-            g_us,
             i_us,
-            loop_us,
             frame_age_us,
-            detector.current_threshold(),
-            dets.bodies.len(),
-            heads,
             selection.map(|_| track_id),
             selection.map_or(Point::default(), |s| s.error_px),
-            cpp,
         );
     }
 
     let _ = rx_thread.join();
     let _ = control_thread.join();
     let _ = diag_thread.join();
-    println!("PC2 stopped cleanly.");
+    if !live_tty {
+        println!("pc2 stopped");
+    }
 }

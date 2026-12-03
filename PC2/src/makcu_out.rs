@@ -79,7 +79,6 @@ impl GateState {
 pub struct MakcuBridge {
     device: Arc<Device>,
     port_name: String,
-    summary: String,
     gate: Arc<Mutex<GateState>>,
     firing_since: Arc<Mutex<Option<Instant>>>,
     connected: Arc<AtomicBool>,
@@ -112,8 +111,6 @@ impl MakcuBridge {
             let _ = dev.unlock_all(Blanket::Aim, Direction::Both);
         }
 
-        let summary = build_summary(&dev, mouse_scale);
-
         let stream = dev
             .input_events([CatchFilter::watch_class(Class::Button)])
             .map_err(|e| format!("Medius button catch failed: {e}"))?;
@@ -137,7 +134,6 @@ impl MakcuBridge {
         Ok(Self {
             device: dev,
             port_name,
-            summary,
             gate,
             firing_since,
             connected,
@@ -152,10 +148,6 @@ impl MakcuBridge {
 
     pub fn port_name(&self) -> &str {
         &self.port_name
-    }
-
-    pub fn summary(&self) -> &str {
-        &self.summary
     }
 
     pub fn is_connected(&self) -> bool {
@@ -274,27 +266,6 @@ fn apply_forced_poll_rate(dev: &Device, force_poll_hz: u16) -> Result<(), String
         }
     }
     Ok(())
-}
-
-fn build_summary(dev: &Device, mouse_scale: i16) -> String {
-    let ver_str = dev
-        .query_version()
-        .map_or_else(|_| "fw ?".to_owned(), |v| v.to_string());
-    let clone_str = match dev.device_info() {
-        Ok(info) if info.is_cloned() => format!("{info}"),
-        _ => "uncloned".to_owned(),
-    };
-    let rate_str = match dev.query_rate() {
-        Ok(r) if r.poll_period_us > 0 => {
-            let clone_hz = (1_000_000.0 / f64::from(r.poll_period_us)).round() as u32;
-            match r.native_hz() {
-                Some(nhz) => format!("poll {clone_hz}Hz (native {nhz:.0}Hz)"),
-                None => format!("poll {clone_hz}Hz"),
-            }
-        }
-        _ => "poll ?".to_owned(),
-    };
-    format!("Medius {ver_str}, {clone_str}, {rate_str}, scale {mouse_scale}%")
 }
 
 #[allow(clippy::too_many_arguments)]
