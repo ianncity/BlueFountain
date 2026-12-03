@@ -133,7 +133,7 @@ impl Default for CurveConfig {
             speed_scale: 1.50,
             seed_hfov_deg: 83.0,
             deadband_enter_px: 1.5,
-            deadband_exit_px: 2.75,
+            deadband_exit_px: 3.0,
             lead_ms: 20.0,
             max_lead_px: 24.0,
         }

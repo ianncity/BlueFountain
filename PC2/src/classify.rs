@@ -91,12 +91,13 @@ pub fn select_target(
     dets: &FrameDetections,
 ) -> Option<TargetSelection> {
     let centre = Point::new(side as f32 * 0.5, side as f32 * 0.5);
-    let mut best: Option<(f32, TargetSelection)> = None;
+    let mut best: Option<(bool, f32, TargetSelection)> = None;
 
     for body in &dets.bodies {
         if dets.dead_bodies.iter().any(|&d| body.bounds.iou(d) >= 0.35) {
             continue;
         }
+        let legs_only = body.head.is_none() && body.torso.is_none() && body.legs_count > 0;
         let aim_pt = body
             .head
             .map(|r| r.center())
@@ -113,8 +114,12 @@ pub fn select_target(
             continue;
         }
         let cost = dist - body.score * 8.0;
-        if best.is_none_or(|(best_cost, _)| cost < best_cost) {
+        let better = best.is_none_or(|(best_legs_only, best_cost, _)| {
+            (!legs_only && best_legs_only) || (legs_only == best_legs_only && cost < best_cost)
+        });
+        if better {
             best = Some((
+                legs_only,
                 cost,
                 TargetSelection {
                     error_px: Point::new(aim_pt.x - centre.x, aim_pt.y - centre.y),
@@ -124,7 +129,7 @@ pub fn select_target(
         }
     }
 
-    best.map(|(_, sel)| sel)
+    best.map(|(_, _, sel)| sel)
 }
 
 /// Dynamic hysteresis confidence gate (`base_conf` idle -> `relaxed_conf` while tracking).
@@ -1445,6 +1450,28 @@ mod tests {
             kill_markers: vec![],
         };
         assert!(select_target(256, &cfg, &det_cfg, &dets_dead).is_none());
+
+        let legs_only_closer = BodyCandidate {
+            bounds: Rect { x: 128.0, y: 128.0, w: 20.0, h: 30.0 },
+            head: None,
+            torso: None,
+            legs_count: 1,
+            legs: [Rect { x: 128.0, y: 128.0, w: 20.0, h: 30.0 }, Rect::default()], // center (138, 143) -> dist 18px
+            score: 0.95,
+        };
+        let dets_prefer_upper = FrameDetections {
+            bodies: vec![legs_only_closer, inside],
+            ..Default::default()
+        };
+        let sel_upper = select_target(256, &cfg, &det_cfg, &dets_prefer_upper).unwrap();
+        assert!((sel_upper.error_px.x - 55.0).abs() < 1e-3);
+
+        let dets_legs_only = FrameDetections {
+            bodies: vec![legs_only_closer],
+            ..Default::default()
+        };
+        let sel_legs = select_target(256, &cfg, &det_cfg, &dets_legs_only).unwrap();
+        assert!((sel_legs.error_px.x - 10.0).abs() < 1e-3);
     }
 
     #[test]

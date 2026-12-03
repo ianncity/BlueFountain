@@ -403,8 +403,8 @@ impl<'a> CurveSession<'a> {
             && firing_drift.abs() < 1.0
             && radius_px <= f64::from(threshold);
         if self.on_target && !on_target && stationary && firing_drift.abs() < 1.0 {
-            if radius_px <= 4.5 && self.exit_confirm_streak == 0 {
-                self.exit_confirm_streak = 1;
+            if radius_px <= 5.0 && self.exit_confirm_streak < 2 {
+                self.exit_confirm_streak += 1;
                 on_target = true;
             } else {
                 self.exit_confirm_streak = 0;
