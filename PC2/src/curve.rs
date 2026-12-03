@@ -29,11 +29,14 @@ pub struct ObservationTarget {
 }
 
 #[derive(Clone, Copy, Debug)]
-struct InnovationState {
-    prev_err: Vec2,
-    prev_emitted: (i32, i32),
-    prev_wall_us: i64,
-    vel_common: Vec2,
+struct TrackerState {
+    prev_cap_px: Point,
+    prev_cap_sent: (i32, i32),
+    prev_filtered_err: Vec2,
+    prev_raw_err: Vec2,
+    prev_obs_emitted: (i32, i32),
+    prev_obs_wall_us: i64,
+    filter_vel: Vec2,
 }
 
 /// Stateful per-session trajectory generator backed purely by `abcurves.dll` (`Planner` + `SegmentController`).
@@ -44,18 +47,22 @@ pub struct CurveSession<'a> {
     cur_sample: Option<Sample>,
     sample_frac_rem: f64,
     tick_us: i64,
+    min_capture_us: i64,
     wall_us: i64,
     tick_history: VecDeque<(i64, i64)>,
     skipped_time_us: i64,
     startup_credit_ticks: usize,
     target_speed_scale: f64,
     emitted_counts: (i32, i32),
-    innov: Option<InnovationState>,
+    cpp_mul: Vec2,
+    last_nominal_cpp: Option<Point>,
+    tracker: Option<TrackerState>,
     last_observation: Option<(i64, Vec2)>,
     previous_capture_us: Option<i64>,
     started: bool,
     emitted_motion: bool,
     on_target: bool,
+    compress_idle: bool,
     recoil_in_plan: bool,
     static_bias: Vec2,
     rem_x: f64,
@@ -147,18 +154,22 @@ impl<'a> CurveSession<'a> {
             cur_sample: None,
             sample_frac_rem: 0.0,
             tick_us: 0,
+            min_capture_us: 0,
             wall_us: 0,
             tick_history: VecDeque::with_capacity(300),
             skipped_time_us: 0,
             startup_credit_ticks: 0,
             target_speed_scale: 1.0,
             emitted_counts: (0, 0),
-            innov: None,
+            cpp_mul: Vec2 { x: 1.0, y: 1.0 },
+            last_nominal_cpp: None,
+            tracker: None,
             last_observation: None,
             previous_capture_us: None,
             started: false,
             emitted_motion: false,
             on_target: false,
+            compress_idle: false,
             recoil_in_plan: false,
             static_bias: Vec2::default(),
             rem_x: 0.0,
@@ -177,18 +188,20 @@ impl<'a> CurveSession<'a> {
         self.cur_sample = None;
         self.sample_frac_rem = 0.0;
         self.tick_us = 0;
+        self.min_capture_us = 0;
         self.wall_us = 0;
         self.tick_history.clear();
         self.skipped_time_us = 0;
         self.startup_credit_ticks = 0;
         self.target_speed_scale = 1.0;
         self.emitted_counts = (0, 0);
-        self.innov = None;
+        self.tracker = None;
         self.last_observation = None;
         self.previous_capture_us = None;
         self.started = false;
         self.emitted_motion = false;
         self.on_target = false;
+        self.compress_idle = false;
         self.recoil_in_plan = false;
         self.static_bias = Vec2::default();
         self.rem_x = 0.0;
@@ -234,87 +247,148 @@ impl<'a> CurveSession<'a> {
         if target.full_width >= 320 {
             self.last_full_width = target.full_width;
         }
+        if let Some(prev) = self.last_nominal_cpp {
+            let changed_x = (prev.x - target.counts_per_px.x).abs() > 1e-3;
+            let changed_y = (prev.y - target.counts_per_px.y).abs() > 1e-3;
+            if changed_x {
+                if (target.counts_per_px.x - prev.x).abs() > 0.50 * prev.x.abs().max(0.1) {
+                    self.cpp_mul.x = 1.0;
+                } else {
+                    // External pan calibration moved nominal cpp; keep effective gain smooth while relaxing override toward 1.0.
+                    let kept = (self.cpp_mul.x * f64::from(prev.x / target.counts_per_px.x)).clamp(0.25, 2.0);
+                    self.cpp_mul.x = kept * 0.65 + 0.35;
+                }
+            }
+            if changed_y {
+                if (target.counts_per_px.y - prev.y).abs() > 0.50 * prev.y.abs().max(0.1) {
+                    self.cpp_mul.y = 1.0;
+                } else {
+                    let kept = (self.cpp_mul.y * f64::from(prev.y / target.counts_per_px.y)).clamp(0.25, 2.0);
+                    self.cpp_mul.y = kept * 0.65 + 0.35;
+                }
+            }
+        }
+        self.last_nominal_cpp = Some(target.counts_per_px);
+
         let common_to_px = COMMON_RADIANS_PER_COUNT
             * focal_px_from_hfov(self.last_full_width, self.cfg.seed_hfov_deg);
-        self.device_gain = Vec2 {
-            x: common_to_px * f64::from(target.counts_per_px.x),
-            y: common_to_px * f64::from(target.counts_per_px.y),
-        };
         let capture_timestamp_us = self.wall_us - frame_age_us;
+        let sent_at_cap = (
+            self.emitted_counts.0 - sent_since_frame.0,
+            self.emitted_counts.1 - sent_since_frame.1,
+        );
+
+        let world_vel = target.velocity_px_s;
+        let speed_sq = world_vel.x * world_vel.x + world_vel.y * world_vel.y;
+        let stationary = speed_sq < STATIONARY_SPEED_PX_S * STATIONARY_SPEED_PX_S;
+        let firing_drift = (target.firing_drift_px_s * frame_age_us as f32 * 1e-6)
+            .clamp(-12.0, 12.0);
+        let mut crossed_zero_overshoot = false;
+        if stationary && target.firing_drift_px_s.abs() < 1.0
+            && let Some(prev) = self.tracker
+        {
+            let d_sent_cap = (
+                sent_at_cap.0 - prev.prev_cap_sent.0,
+                sent_at_cap.1 - prev.prev_cap_sent.1,
+            );
+            let jumped_x = self.adapt_axis_cpp(
+                d_sent_cap.0,
+                prev.prev_cap_px.x,
+                target.error_px.x,
+                f64::from(target.counts_per_px.x),
+                true,
+            );
+            let jumped_y = self.adapt_axis_cpp(
+                d_sent_cap.1,
+                prev.prev_cap_px.y,
+                target.error_px.y,
+                f64::from(target.counts_per_px.y),
+                false,
+            );
+            crossed_zero_overshoot = jumped_x || jumped_y;
+        }
+
+        self.device_gain = Vec2 {
+            x: common_to_px * f64::from(target.counts_per_px.x) * self.cpp_mul.x,
+            y: common_to_px * f64::from(target.counts_per_px.y) * self.cpp_mul.y,
+        };
+        if crossed_zero_overshoot {
+            self.samples.clear();
+            self.cur_sample = None;
+            self.sample_frac_rem = 0.0;
+            self.static_bias = Vec2::default();
+            let _ = self.ctrl.clear_pending_observations();
+        }
+
         // Sparse observations must lead across a longer gap between replans.
         let low_rate_allowance_ms = self.previous_capture_us.replace(capture_timestamp_us)
             .map_or(0.0, |previous| {
                 ((capture_timestamp_us - previous) as f32 * 0.001 - 35.0).clamp(0.0, 65.0)
             });
-        let velocity = target.velocity_px_s;
-        let speed_sq = velocity.x * velocity.x + velocity.y * velocity.y;
-        let capture_us = self.tick_at(capture_timestamp_us);
-        let stationary = speed_sq < STATIONARY_SPEED_PX_S * STATIONARY_SPEED_PX_S;
+        let min_age_safe_us = if frame_age_us < 245_000 {
+            self.min_capture_us.max(self.tick_us - 240_000)
+        } else {
+            self.min_capture_us
+        }
+        .min(self.tick_us);
+        let capture_us = self
+            .tick_at(capture_timestamp_us)
+            .clamp(min_age_safe_us, self.tick_us);
         let horizon_s = (frame_age_us as f32 * 0.001 + self.cfg.lead_ms + low_rate_allowance_ms)
             .min(MAX_PREDICTION_MS) * 0.001;
         let mut px = target.error_px;
         if !stationary {
             let lead = self.cfg.max_lead_px;
-            px.x += (velocity.x * horizon_s).clamp(-lead, lead);
-            px.y += (velocity.y * horizon_s).clamp(-lead, lead);
+            px.x += (world_vel.x * horizon_s).clamp(-lead, lead);
+            px.y += (world_vel.y * horizon_s).clamp(-lead, lead);
         }
-        let firing_drift = (target.firing_drift_px_s * frame_age_us as f32 * 1e-6)
-            .clamp(-12.0, 12.0);
         px.y += firing_drift;
 
-        let mut error = pixels_to_common_counts(px, self.last_full_width, self.cfg.seed_hfov_deg);
-        error.x -= f64::from(sent_since_frame.0) / self.device_gain.x;
-        error.y += f64::from(sent_since_frame.1) / self.device_gain.y;
-
-        // World-space OneEuro smoothing on frame-to-frame innovation subtracts self-emitted counts
-        // first so detector box jitter is damped without adding lag to flicks or fast target switches.
-        if let Some(prev) = self.innov {
-            let dt_s = if self.wall_us > prev.prev_wall_us {
-                ((self.wall_us - prev.prev_wall_us) as f64 * 1e-6).clamp(0.008, 0.25)
+        let raw_error = pixels_to_common_counts(px, self.last_full_width, self.cfg.seed_hfov_deg);
+        let raw_error = Vec2 {
+            x: raw_error.x - f64::from(sent_since_frame.0) / self.device_gain.x,
+            y: raw_error.y + f64::from(sent_since_frame.1) / self.device_gain.y,
+        };
+        let mut error = raw_error;
+        let mut next_filter_vel = Vec2::default();
+        if stationary && let Some(prev) = self.tracker {
+            let dt_s = if self.wall_us > prev.prev_obs_wall_us {
+                ((self.wall_us - prev.prev_obs_wall_us) as f64 * 1e-6).clamp(0.008, 0.25)
             } else {
                 0.033
             };
-            let d_sent_x = self.emitted_counts.0 - prev.prev_emitted.0;
-            let d_sent_y = self.emitted_counts.1 - prev.prev_emitted.1;
-            let pred_x = prev.prev_err.x - f64::from(d_sent_x) / self.device_gain.x;
-            let pred_y = prev.prev_err.y + f64::from(d_sent_y) / self.device_gain.y;
-            let innov_x = error.x - pred_x;
-            let innov_y = error.y - pred_y;
-            let innov_px = (innov_x * innov_x + innov_y * innov_y).sqrt() * common_to_px;
-            if innov_px < 9.0 {
-                let raw_vx = innov_x / dt_s;
-                let raw_vy = innov_y / dt_s;
-                let alpha_d = smoothing_alpha(dt_s, 5.5);
-                let vx = prev.vel_common.x + alpha_d * (raw_vx - prev.vel_common.x);
-                let vy = prev.vel_common.y + alpha_d * (raw_vy - prev.vel_common.y);
-                let smoothed_speed_px_s = (vx * vx + vy * vy).sqrt() * common_to_px;
-                let step_excess_px_s = (innov_px - 3.8).max(0.0) / dt_s;
-                let cutoff = 1.5 + 0.14 * smoothed_speed_px_s.max(step_excess_px_s);
-                let alpha = smoothing_alpha(dt_s, cutoff);
-                error.x = pred_x + alpha * innov_x;
-                error.y = pred_y + alpha * innov_y;
-                self.innov = Some(InnovationState {
-                    prev_err: error,
-                    prev_emitted: self.emitted_counts,
-                    prev_wall_us: self.wall_us,
-                    vel_common: Vec2 { x: vx, y: vy },
-                });
-            } else {
-                self.innov = Some(InnovationState {
-                    prev_err: error,
-                    prev_emitted: self.emitted_counts,
-                    prev_wall_us: self.wall_us,
-                    vel_common: Vec2::default(),
-                });
-            }
-        } else {
-            self.innov = Some(InnovationState {
-                prev_err: error,
-                prev_emitted: self.emitted_counts,
-                prev_wall_us: self.wall_us,
-                vel_common: Vec2::default(),
-            });
+            let d_emitted_x = self.emitted_counts.0 - prev.prev_obs_emitted.0;
+            let d_emitted_y = self.emitted_counts.1 - prev.prev_obs_emitted.1;
+            let pred_x = prev.prev_filtered_err.x - f64::from(d_emitted_x) / self.device_gain.x;
+            let pred_y = prev.prev_filtered_err.y + f64::from(d_emitted_y) / self.device_gain.y;
+            let (fx, vx) = filter_jitter_axis(
+                raw_error.x,
+                pred_x,
+                prev.prev_raw_err.x,
+                prev.filter_vel.x,
+                dt_s,
+                common_to_px,
+            );
+            let (fy, vy) = filter_jitter_axis(
+                raw_error.y,
+                pred_y,
+                prev.prev_raw_err.y,
+                prev.filter_vel.y,
+                dt_s,
+                common_to_px,
+            );
+            error = Vec2 { x: fx, y: fy };
+            next_filter_vel = Vec2 { x: vx, y: vy };
         }
+        self.tracker = Some(TrackerState {
+            prev_cap_px: target.error_px,
+            prev_cap_sent: sent_at_cap,
+            prev_filtered_err: error,
+            prev_raw_err: raw_error,
+            prev_obs_emitted: self.emitted_counts,
+            prev_obs_wall_us: self.wall_us,
+            filter_vel: next_filter_vel,
+        });
 
         let radius_px = (error.x * error.x + error.y * error.y).sqrt() * common_to_px;
         let threshold = if self.on_target {
@@ -332,6 +406,7 @@ impl<'a> CurveSession<'a> {
                 self.skipped_time_us += last.timestamp_us - self.tick_us;
                 self.tick_us = last.timestamp_us;
             }
+            self.min_capture_us = self.tick_us;
             self.samples.clear();
             self.cur_sample = None;
             self.sample_frac_rem = 0.0;
@@ -339,12 +414,16 @@ impl<'a> CurveSession<'a> {
             self.emitted_motion = false;
             self.target_speed_scale = 1.0;
             self.static_bias = Vec2::default();
+            if let Some(tr) = &mut self.tracker {
+                tr.filter_vel = Vec2::default();
+            }
             self.rem_x = 0.0;
             self.rem_y = 0.0;
             self.ctrl.clear_pending_observations().map_err(|e| format!("pause: {e}"))?;
             self.ctrl.unavailable(self.tick_us, self.tick_us, true).map_err(|e| format!("pause: {e}"))?;
         }
         self.on_target = on_target;
+        self.compress_idle = !on_target && (!stationary || radius_px >= 7.0);
         if on_target {
             return Ok(());
         }
@@ -360,7 +439,7 @@ impl<'a> CurveSession<'a> {
             f64::from(self.cfg.speed_scale)
         };
 
-        if stationary && firing_drift.abs() < 1.0 && radius_px < 16.0 {
+        if stationary && !crossed_zero_overshoot && firing_drift.abs() < 1.0 && radius_px < 16.0 {
             let limit = 4.5 / common_to_px;
             self.static_bias.x = (0.88 * self.static_bias.x + 0.14 * error.x).clamp(-limit, limit);
             self.static_bias.y = (0.88 * self.static_bias.y + 0.14 * error.y).clamp(-limit, limit);
@@ -416,6 +495,27 @@ impl<'a> CurveSession<'a> {
             report.1 += extra.1;
             self.skipped_time_us += self.tick_us - previous_tick_us;
         }
+        // Once tracking is active, compress long native post-saccade idle pauses (mode == 2) when off-target.
+        if report == (0, 0)
+            && self.emitted_motion
+            && self.compress_idle
+            && self.ctrl.planner_state().is_ok_and(|s| s.mode == 2)
+        {
+            for _ in 0..8 {
+                let previous_tick_us = self.tick_us;
+                let _ = self.consume_sample_fraction(1.0)?;
+                let extra = self.drain_rounded_counts();
+                self.skipped_time_us += self.tick_us - previous_tick_us;
+                if extra != (0, 0) {
+                    report.0 += extra.0;
+                    report.1 += extra.1;
+                    break;
+                }
+                if self.ctrl.planner_state().is_ok_and(|s| s.mode != 2) {
+                    break;
+                }
+            }
+        }
         if self.tick_history.len() >= 300 {
             self.tick_history.pop_front();
         }
@@ -465,12 +565,80 @@ impl<'a> CurveSession<'a> {
         self.rem_y -= iy as f64;
         (ix, iy)
     }
+
+    fn adapt_axis_cpp(
+        &mut self,
+        d_sent: i32,
+        prev_px: f32,
+        cur_px: f32,
+        nominal_cpp: f64,
+        is_x: bool,
+    ) -> bool {
+        if d_sent.abs() < 14 {
+            return false;
+        }
+        let d_px = f64::from(prev_px - cur_px);
+        let moving_toward = f64::from(d_sent) * d_px > 0.0;
+        if !moving_toward || d_px.abs() < 12.0 {
+            return false;
+        }
+        let crossed_zero = prev_px * cur_px < 0.0;
+        let mul = if is_x { &mut self.cpp_mul.x } else { &mut self.cpp_mul.y };
+        let eff_cpp = nominal_cpp * *mul;
+        let expected_px = f64::from(d_sent).abs() / eff_cpp;
+        let overshooting = d_px.abs() > expected_px * 1.25;
+        let undershooting = *mul < 0.98 && !crossed_zero && d_px.abs() < expected_px * 0.80;
+        if overshooting {
+            let measured_cpp = f64::from(d_sent).abs() / d_px.abs();
+            let ratio_mul = (measured_cpp / nominal_cpp).clamp(0.25, 2.0);
+            if ratio_mul < *mul {
+                let w = if crossed_zero { 0.65 } else { 0.50 };
+                *mul = (*mul * (1.0 - w) + ratio_mul * w).clamp(0.25, 2.0);
+            }
+        } else if undershooting {
+            let measured_cpp = f64::from(d_sent).abs() / d_px.abs();
+            let ratio_mul = (measured_cpp / nominal_cpp).clamp(0.25, 1.0);
+            *mul = (*mul * 0.75 + ratio_mul * 0.25).clamp(0.25, 2.0);
+        }
+        overshooting && crossed_zero && cur_px.abs() >= 5.0
+    }
 }
 
 #[inline]
 fn smoothing_alpha(dt_s: f64, cutoff_hz: f64) -> f64 {
     let rc = 1.0 / (2.0 * PI_F64 * cutoff_hz);
     dt_s / (dt_s + rc)
+}
+
+fn filter_jitter_axis(
+    raw: f64,
+    pred: f64,
+    prev_raw: f64,
+    prev_vel: f64,
+    dt_s: f64,
+    common_to_px: f64,
+) -> (f64, f64) {
+    // Pass meaningful overshoots / rapid snap-ins directly while damping near-zero box jitter.
+    let pred_px = pred.abs() * common_to_px;
+    let crossed_zero = pred_px > 4.0 && raw * pred <= 0.0;
+    let faster_close = pred_px > 8.0
+        && raw.abs() < pred.abs() * 0.60
+        && (raw - prev_raw) * prev_raw < 0.0;
+    if crossed_zero || faster_close {
+        return (raw, 0.0);
+    }
+    let innov = raw - pred;
+    let innov_px = innov.abs() * common_to_px;
+    if innov_px >= 9.0 {
+        return (raw, 0.0);
+    }
+    let raw_v = innov / dt_s;
+    let alpha_d = smoothing_alpha(dt_s, 5.0);
+    let vel = prev_vel + alpha_d * (raw_v - prev_vel);
+    let speed_px_s = (vel.abs() * common_to_px).max((innov_px - 3.5).max(0.0) / dt_s);
+    let cutoff = 1.5 + 0.12 * speed_px_s;
+    let alpha = smoothing_alpha(dt_s, cutoff);
+    (pred + alpha * innov, vel)
 }
 
 #[inline]
@@ -1214,6 +1382,139 @@ mod tests {
             } else {
                 assert!(rms <= 8.5, "LIVE[{label}] strafe rms too large ({rms:.2}px)");
             }
+        }
+    }
+
+    #[test]
+    #[ignore = "loads bundled abcurves library"]
+    fn audit_live_tracking_scenarios() {
+        prepare_test_abcurves_lib();
+        let cfg = CurveConfig::default();
+        let model = CurveSession::load_model(cfg.commitment_ms, None).unwrap();
+
+        #[derive(Clone, Copy)]
+        struct Case {
+            name: &'static str,
+            true_cpp: f32,
+            cfg_cpp: f32,
+            delay_ms: usize,
+            frame_ms: usize,
+            jitter_amp: f32,
+            hid_lag_ms: usize,
+            manual_px_per_frame: f32,
+            speed_scale_override: Option<f32>,
+        }
+        let cases = [
+            Case { name: "sit_exact_1.5x", true_cpp: 1.15, cfg_cpp: 1.15, delay_ms: 15, frame_ms: 33, jitter_amp: 0.0, hid_lag_ms: 0, manual_px_per_frame: 0.0, speed_scale_override: None },
+            Case { name: "sit_exact_8ms_hid_lag", true_cpp: 1.15, cfg_cpp: 1.15, delay_ms: 15, frame_ms: 33, jitter_amp: 1.8, hid_lag_ms: 8, manual_px_per_frame: 0.0, speed_scale_override: None },
+            Case { name: "sit_fast_game_cpp0.65", true_cpp: 0.65, cfg_cpp: 1.15, delay_ms: 15, frame_ms: 33, jitter_amp: 1.8, hid_lag_ms: 0, manual_px_per_frame: 0.0, speed_scale_override: None },
+            Case { name: "sit_slow_game_cpp2.2", true_cpp: 2.20, cfg_cpp: 1.15, delay_ms: 15, frame_ms: 33, jitter_amp: 1.8, hid_lag_ms: 0, manual_px_per_frame: 0.0, speed_scale_override: None },
+            Case { name: "sit_manual_nudge", true_cpp: 1.15, cfg_cpp: 1.15, delay_ms: 18, frame_ms: 33, jitter_amp: 1.8, hid_lag_ms: 0, manual_px_per_frame: 1.5, speed_scale_override: None },
+            Case { name: "move_stop_reverse", true_cpp: 1.15, cfg_cpp: 1.15, delay_ms: 18, frame_ms: 33, jitter_amp: 1.8, hid_lag_ms: 6, manual_px_per_frame: 0.0, speed_scale_override: None },
+            Case { name: "15hz_sit", true_cpp: 1.15, cfg_cpp: 1.15, delay_ms: 20, frame_ms: 67, jitter_amp: 2.0, hid_lag_ms: 6, manual_px_per_frame: 0.0, speed_scale_override: None },
+        ];
+
+        for c in cases {
+            let mut local_cfg = cfg.clone();
+            if let Some(s) = c.speed_scale_override {
+                local_cfg.speed_scale = s;
+            }
+            let mut planner = CurveSession::create_planner(&model, 17).unwrap();
+            let mut session = CurveSession::new(&mut planner, local_cfg).unwrap();
+            let target_at = |ms: usize| -> Point {
+                if c.name == "move_stop_reverse" {
+                    if ms < 500 {
+                        Point::new(30.0, -10.0)
+                    } else if ms < 1100 {
+                        let dt = (ms - 500) as f32 * 0.001;
+                        Point::new(30.0 + 130.0 * dt, -10.0 - 20.0 * dt)
+                    } else if ms < 1600 {
+                        Point::new(108.0, -22.0)
+                    } else {
+                        let dt = (ms - 1600) as f32 * 0.001;
+                        Point::new(108.0 - 150.0 * dt, -22.0 + 30.0 * dt)
+                    }
+                } else {
+                    Point::new(38.0, -12.0)
+                }
+            };
+
+            let total_ms = 2400;
+            let mut cam_hist = vec![Point::default(); total_ms];
+            let mut sent_hist = vec![(0i32, 0i32); total_ms];
+            let mut cam_px = Point::default();
+            let mut sent_counts = (0i32, 0i32);
+            let mut errs = Vec::new();
+            let mut overshoot = 0.0f32;
+            let mut flips = 0usize;
+            let mut prev_sx = 0i32;
+
+            for ms in 0..total_ms {
+                cam_hist[ms] = cam_px;
+                sent_hist[ms] = sent_counts;
+                if ms >= c.delay_ms && (ms - c.delay_ms) % c.frame_ms == 0 {
+                    let cap = ms - c.delay_ms;
+                    let tw = target_at(cap);
+                    let cpos = cam_hist[cap];
+                    let n = [0.0f32, 1.0, -0.8, 0.5, -1.0, 0.7][cap / c.frame_ms % 6] * c.jitter_amp;
+                    let err_px = Point::new(tw.x - cpos.x + n, tw.y - cpos.y - n * 0.7);
+                    let since = (sent_counts.0 - sent_hist[cap].0, sent_counts.1 - sent_hist[cap].1);
+                    session.observe_frame(
+                        ObservationTarget {
+                            error_px: err_px,
+                            counts_per_px: Point::new(c.cfg_cpp, c.cfg_cpp),
+                            full_width: 2560,
+                            velocity_px_s: Point::default(),
+                            firing_drift_px_s: 0.0,
+                        },
+                        since,
+                        c.delay_ms as i64 * 1000,
+                    ).unwrap();
+                    if c.manual_px_per_frame != 0.0 && ms < 700 {
+                        cam_px.x += c.manual_px_per_frame;
+                    }
+                }
+                let (dx, dy) = session.step_1ms().unwrap();
+                sent_counts.0 += dx;
+                sent_counts.1 += dy;
+                let vis_ms = ms.saturating_sub(c.hid_lag_ms);
+                let lag_counts = if c.hid_lag_ms == 0 {
+                    (dx, dy)
+                } else if ms >= c.hid_lag_ms {
+                    (sent_hist[vis_ms].0 - sent_hist[vis_ms.saturating_sub(1)].0,
+                     sent_hist[vis_ms].1 - sent_hist[vis_ms.saturating_sub(1)].1)
+                } else {
+                    (0, 0)
+                };
+                cam_px.x += lag_counts.0 as f32 / c.true_cpp;
+                cam_px.y += lag_counts.1 as f32 / c.true_cpp;
+                let t = target_at(ms);
+                let dist = t.dist(cam_px);
+                if c.name != "move_stop_reverse" && cam_px.x > t.x {
+                    overshoot = overshoot.max(cam_px.x - t.x);
+                }
+                if ms >= 400 {
+                    errs.push(dist);
+                    let sx = dx.signum();
+                    if sx != 0 && prev_sx != 0 && sx != prev_sx {
+                        flips += 1;
+                    }
+                    if sx != 0 {
+                        prev_sx = sx;
+                    }
+                }
+            }
+            let rms = (errs.iter().map(|v| v * v).sum::<f32>() / errs.len() as f32).sqrt();
+            errs.sort_by(f32::total_cmp);
+            let p95 = errs[errs.len() * 95 / 100];
+            let max = *errs.last().unwrap();
+            let diag = session.ctrl.diagnostics().unwrap();
+            eprintln!(
+                "AUDIT[{:22}] rms={rms:5.2}px p95={p95:5.2}px max={max:5.2}px over={overshoot:5.2}px flips={flips:3} acc={} rej={} stale={} ooo={}",
+                c.name, diag.accepted_observations, diag.rejected_observations, diag.stale_observations, diag.out_of_order_observations
+            );
+            assert!(rms < 7.0, "AUDIT[{}] excessive RMS ({rms:.2}px)", c.name);
+            assert!(flips <= 12, "AUDIT[{}] excessive direction reversals ({flips})", c.name);
         }
     }
 }

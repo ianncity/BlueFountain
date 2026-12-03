@@ -27,7 +27,7 @@ use config::Config;
 use curve::{CurveSession, ObservationTarget};
 use diag::{StaticInfo, Telemetry};
 use grade::GradeWorkspace;
-use interframe::{CameraReference, PatchTemplate};
+use interframe::{CameraReference, FrameKinematics, PatchTemplate};
 use makcu_out::{MakcuBridge, SentCounts};
 use net::{ReceivedMeta, UdpFrameReceiver};
 use types::Point;
@@ -45,6 +45,14 @@ static RUNNING: AtomicBool = AtomicBool::new(true);
 const MAX_OBSERVATION_AGE: Duration = Duration::from_millis(240);
 const MAX_TRAJECTORY_AGE: Duration = Duration::from_millis(310);
 const MAX_TRAJECTORY_WITHOUT_UPDATE: Duration = Duration::from_millis(180);
+// Account for serial -> Medius USB HID -> game engine render lag before DXGI present.
+const VISUAL_HID_LAG: Duration = Duration::from_millis(5);
+
+#[inline]
+fn visual_sent_at(makcu: &MakcuBridge, sampled_at: Instant) -> SentCounts {
+    let visual_at = sampled_at.checked_sub(VISUAL_HID_LAG).unwrap_or(sampled_at);
+    makcu.sent_at(visual_at)
+}
 
 #[cfg(windows)]
 unsafe extern "system" fn ctrl_handler(_ctrl_type: u32) -> BOOL {
@@ -733,7 +741,7 @@ fn main() {
                         let tracking = rx_shared.lock().ok().and_then(|vision| vision.seed.map(|seed| (seed, vision.last_match)));
                         if let Some((seed, previous)) = tracking && seed.source.sampled_at >= opened_at {
                             let sampled_at = meta.estimated_sample_time();
-                            let sent_at_sample = rx_makcu.sent_at(sampled_at);
+                            let sent_at_sample = visual_sent_at(&rx_makcu, sampled_at);
                             if let Some(result) = seed.follow(&rx_buf, side, sampled_at, sent_at_sample,
                                 previous, rx_makcu.firing_started_at())
                                 && let Ok(mut vision) = rx_shared.lock()
@@ -894,7 +902,7 @@ fn main() {
     // Main Thread: RAM conditioning -> GPU YOLO26 -> stateless target selection.
     let mut rgb = vec![0u8; raw_bytes];
     let mut grade_ws = GradeWorkspace::new(side);
-    let cpp = Point::new(cfg.targeting.counts_per_px[0], cfg.targeting.counts_per_px[1]);
+    let mut kinematics = FrameKinematics::new(cfg.targeting.counts_per_px);
     let kill_disable = Duration::from_millis(u64::from(cfg.targeting.kill_disable_ms));
     let mut kill_cooldown = KillCooldown::default();
     let mut track_id = 0u64;
@@ -905,7 +913,7 @@ fn main() {
             continue;
         };
         let sampled_at = meta.estimated_sample_time();
-        let sent_at_sample = makcu.sent_at(sampled_at);
+        let sent_at_sample = visual_sent_at(&makcu, sampled_at);
 
         if let Err(e) =
             detector.prepare_conditioned(&rgb, side, &cfg.conditioning, &mut grade_ws)
@@ -928,11 +936,21 @@ fn main() {
         let selection = (!kill_disabled)
             .then(|| select_target(cfg.network.side, &cfg.targeting, &cfg.detection, &dets))
             .flatten();
+        let gate_open = makcu.gate().opened_at.is_some();
+        let (cpp, velocity_px_s) = kinematics.update(
+            &rgb,
+            side,
+            sampled_at,
+            sent_at_sample,
+            selection.map(|sel| sel.error_px),
+            makcu.is_firing(),
+            gate_open && !kill_disabled,
+        );
         let target = selection.map(|sel| ObservationTarget {
             error_px: sel.error_px,
             counts_per_px: cpp,
             full_width: meta.full_width,
-            velocity_px_s: Point::default(),
+            velocity_px_s,
             firing_drift_px_s: 0.0,
         });
         if selection.is_some() && !track_active {

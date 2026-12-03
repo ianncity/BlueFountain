@@ -1,5 +1,8 @@
-//! Short-lived position updates between detector frames.
+//! Short-lived position updates and stateless pan/velocity calibration between frames.
 
+use std::time::{Duration, Instant};
+
+use crate::makcu_out::SentCounts;
 use crate::types::{Point, Rect};
 
 const PATCH_SIDE: i32 = 9;
@@ -184,4 +187,269 @@ impl CameraReference {
 fn luma(rgb: &[u8], side: usize, x: i32, y: i32) -> i32 {
     let index = (y as usize * side + x as usize) * 3;
     (77 * i32::from(rgb[index]) + 150 * i32::from(rgb[index + 1]) + 29 * i32::from(rgb[index + 2])) >> 8
+}
+
+#[derive(Clone, Copy)]
+struct PrevVisualFrame {
+    sampled_at: Instant,
+    sent_at_visual: SentCounts,
+    camera: CameraReference,
+    error_px: Option<Point>,
+    vel_px_s: Point,
+    world_pos: Point,
+    world_hist: [Option<(Instant, Point)>; 4],
+}
+
+/// Single-frame camera pan calibrator and world target velocity estimator.
+/// Keeps no cross-frame enemy IDs or phantom target predictions across gaps.
+pub struct FrameKinematics {
+    cpp: Point,
+    prev: Option<PrevVisualFrame>,
+}
+
+impl FrameKinematics {
+    pub fn new(init_cpp: [f32; 2]) -> Self {
+        Self {
+            cpp: Point::new(init_cpp[0], init_cpp[1]),
+            prev: None,
+        }
+    }
+
+    #[cfg(test)]
+    pub fn counts_per_px(&self) -> Point {
+        self.cpp
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn update(
+        &mut self,
+        rgb: &[u8],
+        side: usize,
+        sampled_at: Instant,
+        sent_at_visual: SentCounts,
+        error_px: Option<Point>,
+        is_firing: bool,
+        active: bool,
+    ) -> (Point, Point) {
+        if !active {
+            self.prev = None;
+            return (self.cpp, Point::default());
+        }
+
+        let center_hint = error_px.map_or_else(
+            || Point::new(side as f32 * 0.5, side as f32 * 0.5),
+            |e| Point::new(side as f32 * 0.5 + e.x, side as f32 * 0.5 + e.y),
+        );
+        let mut vel_px_s = Point::default();
+
+        if let Some(prev) = self.prev
+            && let Some(gap) = sampled_at.checked_duration_since(prev.sampled_at)
+        {
+            let dt_s = gap.as_secs_f32();
+            if (0.010..=0.160).contains(&dt_s) {
+                let d_sent = sent_at_visual.since(prev.sent_at_visual);
+                let expected_pan = Point::new(
+                    -(d_sent.0 as f32) / self.cpp.x.max(0.2),
+                    -(d_sent.1 as f32) / self.cpp.y.max(0.2),
+                );
+                let radius = (8.0 + 180.0 * dt_s).clamp(10.0, 36.0).round() as i32;
+                let measured_pan = prev.camera.displacement(rgb, side, expected_pan, radius);
+
+                if !is_firing
+                    && let Some(pan) = measured_pan
+                {
+                    let manual_mag = pan.dist(expected_pan);
+                    let margin = 16.0 + 0.60 * expected_pan.dist(Point::default());
+                    if manual_mag < margin {
+                        adapt_cpp_axis(&mut self.cpp.x, d_sent.0, pan.x);
+                        adapt_cpp_axis(&mut self.cpp.y, d_sent.1, pan.y);
+                    }
+                }
+
+                let pan = measured_pan.unwrap_or(expected_pan);
+                let mut next_world_pos = Point::default();
+                let mut next_hist = [None; 4];
+                if let (Some(prev_err), Some(cur_err)) = (prev.error_px, error_px) {
+                    let world_dx = (cur_err.x - prev_err.x) - pan.x;
+                    let world_dy = (cur_err.y - prev_err.y) - pan.y;
+                    let world_step = (world_dx * world_dx + world_dy * world_dy).sqrt();
+                    if world_step <= 18.0 {
+                        next_world_pos =
+                            Point::new(prev.world_pos.x + world_dx, prev.world_pos.y + world_dy);
+                        next_hist[0] = prev.world_hist[1];
+                        next_hist[1] = prev.world_hist[2];
+                        next_hist[2] = prev.world_hist[3];
+                        next_hist[3] = Some((sampled_at, next_world_pos));
+
+                        // Prefer fast 2-frame (~66ms) onset/reversal detection when displacement clearly clears jitter; fall back to ~100ms span otherwise.
+                        let short_ref = next_hist.iter().flatten().rfind(|(t, _)| {
+                            sampled_at.saturating_duration_since(*t) >= Duration::from_millis(50)
+                        });
+                        let long_ref = next_hist.iter().flatten().find(|(t, _)| {
+                            sampled_at.saturating_duration_since(*t) >= Duration::from_millis(85)
+                        });
+                        let span_vel = |ref_pt: Option<&(Instant, Point)>, min_disp_px: f32| -> (f32, f32) {
+                            if let Some(&(old_t, old_p)) = ref_pt {
+                                let span_s = sampled_at
+                                    .saturating_duration_since(old_t)
+                                    .as_secs_f32()
+                                    .max(0.033);
+                                let dx = next_world_pos.x - old_p.x;
+                                let dy = next_world_pos.y - old_p.y;
+                                if (dx * dx + dy * dy).sqrt() > min_disp_px {
+                                    return (dx / span_s, dy / span_s);
+                                }
+                            }
+                            (0.0, 0.0)
+                        };
+                        let short_v = span_vel(short_ref, 5.2);
+                        let (meas_vx, meas_vy) = if short_v.0 != 0.0 || short_v.1 != 0.0 {
+                            short_v
+                        } else {
+                            span_vel(long_ref, 4.8)
+                        };
+                        let inst_vx = world_dx / dt_s;
+                        let inst_vy = world_dy / dt_s;
+                        let vx = update_axis_vel(prev.vel_px_s.x, meas_vx, inst_vx, dt_s);
+                        let vy = update_axis_vel(prev.vel_px_s.y, meas_vy, inst_vy, dt_s);
+                        vel_px_s = Point::new(vx, vy);
+                    }
+                }
+                self.prev = Some(PrevVisualFrame {
+                    sampled_at,
+                    sent_at_visual,
+                    camera: CameraReference::new(rgb, side, center_hint),
+                    error_px,
+                    vel_px_s,
+                    world_pos: next_world_pos,
+                    world_hist: next_hist,
+                });
+                return (self.cpp, vel_px_s);
+            }
+        }
+
+        let mut init_hist = [None; 4];
+        if error_px.is_some() {
+            init_hist[3] = Some((sampled_at, Point::default()));
+        }
+        self.prev = Some(PrevVisualFrame {
+            sampled_at,
+            sent_at_visual,
+            camera: CameraReference::new(rgb, side, center_hint),
+            error_px,
+            vel_px_s,
+            world_pos: Point::default(),
+            world_hist: init_hist,
+        });
+        (self.cpp, vel_px_s)
+    }
+}
+
+fn adapt_cpp_axis(cpp: &mut f32, d_sent: i32, pan_px: f32) {
+    if d_sent.abs() >= 6 && pan_px.abs() >= 5.0 && (d_sent as f32) * pan_px < 0.0 {
+        let ratio = (d_sent as f32).abs() / pan_px.abs();
+        if (0.20..=6.0).contains(&ratio) && ratio >= *cpp * 0.30 && ratio <= *cpp * 3.3 {
+            let w = if (ratio / *cpp - 1.0).abs() > 0.20 { 0.40 } else { 0.15 };
+            *cpp = (*cpp * (1.0 - w) + ratio * w).clamp(0.20, 6.0);
+        }
+    }
+}
+
+fn update_axis_vel(previous: f32, span_vel: f32, inst_vel: f32, dt_s: f32) -> f32 {
+    // Immediate drop on sustained reversal or stop without falsing on small jitter.
+    if previous.abs() > 55.0 && previous * inst_vel < -2500.0 {
+        return 0.0;
+    }
+    if span_vel.abs() < 32.0 && previous.abs() <= 40.0 {
+        return 0.0;
+    }
+    let decelerating = previous.abs() > 65.0 && span_vel.abs() < 0.58 * previous.abs();
+    let accelerating = previous.abs() < 25.0 && span_vel.abs() >= 75.0 && span_vel * inst_vel > 2500.0;
+    let weight = if decelerating {
+        0.85
+    } else if accelerating {
+        0.65
+    } else {
+        let base: f32 = 0.45;
+        if dt_s > 0.05 { 1.0 - (1.0 - base).powf(dt_s / 0.033) } else { base }
+    };
+    (previous + weight * (span_vel - previous)).clamp(-450.0, 450.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn frame_kinematics_adapts_counts_per_px_and_tracks_world_velocity() {
+        let side = 256usize;
+        let mut tile = vec![0u8; side * side * 3];
+        let mut decoder = zune_jpeg::JpegDecoder::new(zune_core::bytestream::ZCursor::new(
+            include_bytes!("../tests/fixtures/player.jpg").as_slice(),
+        ));
+        decoder.decode_into(&mut tile).unwrap();
+        let scene_w = 512usize;
+        let scene_h = 512usize;
+        let mut scene = vec![0u8; scene_w * scene_h * 3];
+        for y in 0..scene_h {
+            let ty = (y % side).min(side - 1);
+            for x in 0..scene_w {
+                let tx = (x % side).min(side - 1);
+                let s = (ty * side + tx) * 3;
+                let d = (y * scene_w + x) * 3;
+                scene[d..d + 3].copy_from_slice(&tile[s..s + 3]);
+            }
+        }
+        let render_crop = |cam_x: i32, cam_y: i32| -> Vec<u8> {
+            let mut rgb = vec![0u8; side * side * 3];
+            let ox = (128 + cam_x).clamp(0, (scene_w - side) as i32) as usize;
+            let oy = (128 + cam_y).clamp(0, (scene_h - side) as i32) as usize;
+            for r in 0..side {
+                let s = ((oy + r) * scene_w + ox) * 3;
+                let d = r * side * 3;
+                rgb[d..d + side * 3].copy_from_slice(&scene[s..s + side * 3]);
+            }
+            rgb
+        };
+
+        let mut kin = FrameKinematics::new([1.15, 1.15]);
+        let t0 = Instant::now();
+        let true_cpp = 0.65f32;
+        let mut cam_x = 0.0f32;
+        let mut sent = 0i32;
+        let mut world_x = 30.0f32;
+
+        for step in 0..8 {
+            let ts = t0 + Duration::from_millis(step * 33);
+            let rgb = render_crop(cam_x.round() as i32, 0);
+            let err = Some(Point::new(world_x - cam_x, 0.0));
+            let (cpp, vel) = kin.update(
+                &rgb,
+                side,
+                ts,
+                SentCounts::from_xy(sent, 0),
+                err,
+                false,
+                true,
+            );
+            if step < 7 {
+                // Simulate camera moving +10px while enemy moves +4px (121 px/s).
+                let dx_counts = (10.0 * true_cpp).round() as i32;
+                sent += dx_counts;
+                cam_x += dx_counts as f32 / true_cpp;
+                world_x += 4.0;
+            } else {
+                assert!(
+                    (cpp.x - true_cpp).abs() < 0.30,
+                    "cpp should adapt toward true {true_cpp}, got {}",
+                    cpp.x
+                );
+                assert!(
+                    vel.x > 70.0 && vel.x < 170.0,
+                    "expected ~121 px/s world velocity, got {:?}",
+                    vel
+                );
+            }
+        }
+    }
 }

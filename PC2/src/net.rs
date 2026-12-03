@@ -972,6 +972,194 @@ mod tests {
         }
     }
 
+    #[test]
+    #[ignore = "loads bundled ABCurves model and replays textured pan/HID-lag scenarios"]
+    fn e2e_competent_aim_suite() {
+        use crate::config::Config;
+        use crate::curve::{CurveSession, ObservationTarget};
+        use crate::interframe::FrameKinematics;
+        use crate::makcu_out::SentCounts;
+        use crate::types::Point;
+        use crate::{ControlFrames, ControlUpdate, SharedSnapshot};
+
+        const SIDE: usize = 256;
+        const DELAY_MS: usize = 18;
+        const HID_LAG_MS: usize = 6;
+        const FRAME_MS: usize = 33;
+        const TOTAL_MS: usize = 2200;
+
+        let cfg = Config::default();
+        let root = crate::replay_asset_dir();
+        crate::ensure_abcurves_dll_env(&cfg, Some(&root.join("pc2.toml")));
+        let model = CurveSession::load_model(cfg.curve.commitment_ms, None).unwrap();
+
+        let mut capture = vec![0u8; SIDE * SIDE * 3];
+        let mut decoder = JpegDecoder::new(ZCursor::new(include_bytes!("../tests/fixtures/player.jpg").as_slice()));
+        decoder.decode_into(&mut capture).unwrap();
+
+        let scene_side = 512usize;
+        let mut bg = vec![0u8; scene_side * scene_side * 3];
+        for y in 0..scene_side {
+            let ty = y % SIDE;
+            for x in 0..scene_side {
+                let tx = x % SIDE;
+                let s = (ty * SIDE + tx) * 3;
+                let d = (y * scene_side + x) * 3;
+                bg[d..d + 3].copy_from_slice(&capture[s..s + 3]);
+            }
+        }
+        let render_scene = |rgb: &mut [u8], cam: Point, err_px: Point| {
+            let ox = ((scene_side as f32 * 0.5 - SIDE as f32 * 0.5 + cam.x).round() as isize)
+                .clamp(0, (scene_side - SIDE) as isize) as usize;
+            let oy = ((scene_side as f32 * 0.5 - SIDE as f32 * 0.5 + cam.y).round() as isize)
+                .clamp(0, (scene_side - SIDE) as isize) as usize;
+            for r in 0..SIDE {
+                let s = ((oy + r) * scene_side + ox) * 3;
+                rgb[r * SIDE * 3..(r + 1) * SIDE * 3].copy_from_slice(&bg[s..s + SIDE * 3]);
+            }
+            let cx = (SIDE as f32 * 0.5 + err_px.x).round() as isize;
+            let cy = (SIDE as f32 * 0.5 + err_px.y).round() as isize;
+            for row in 0..48isize {
+                let dy = cy - 24 + row;
+                if !(0..SIDE as isize).contains(&dy) {
+                    continue;
+                }
+                for col in 0..48isize {
+                    let dx = cx - 24 + col;
+                    if !(0..SIDE as isize).contains(&dx) {
+                        continue;
+                    }
+                    let src = ((85 - 24 + row as usize) * SIDE + (208 - 24 + col as usize)) * 3;
+                    let dst = (dy as usize * SIDE + dx as usize) * 3;
+                    rgb[dst..dst + 3].copy_from_slice(&capture[src..src + 3]);
+                }
+            }
+        };
+
+        for &(name, true_cpp, jitter, moving) in &[
+            ("e2e_sit_exact_hidlag", 1.15f32, 2.0f32, false),
+            ("e2e_sit_fast_cpp0.65", 0.65f32, 1.8f32, false),
+            ("e2e_sit_slow_cpp2.00", 2.00f32, 1.8f32, false),
+            ("e2e_move_stop_reverse", 1.15f32, 1.8f32, true),
+        ] {
+            let mut planner = CurveSession::create_planner(&model, 19).unwrap();
+            let mut curve = CurveSession::new(&mut planner, cfg.curve.clone()).unwrap();
+            let mut kinematics = FrameKinematics::new(cfg.targeting.counts_per_px);
+            let mut frames = ControlFrames::default();
+            let mut rgb = vec![0u8; SIDE * SIDE * 3];
+            let mut latest_snap = None;
+            let mut cam_hist = vec![Point::default(); TOTAL_MS];
+            let mut sent_hist = vec![(0i32, 0i32); TOTAL_MS];
+            let mut cam = Point::default();
+            let mut sent = (0i32, 0i32);
+            let mut errs = Vec::new();
+            let mut flips = 0usize;
+            let mut prev_sx = 0i32;
+            let start = Instant::now();
+            let target_at = |ms: usize| -> Point {
+                if !moving {
+                    Point::new(36.0, -12.0)
+                } else if ms < 450 {
+                    Point::new(28.0, -10.0)
+                } else if ms < 1050 {
+                    let t = (ms - 450) as f32 * 0.001;
+                    Point::new(28.0 + 130.0 * t, -10.0 - 20.0 * t)
+                } else if ms < 1500 {
+                    Point::new(106.0, -22.0)
+                } else {
+                    let t = (ms - 1500) as f32 * 0.001;
+                    Point::new(106.0 - 140.0 * t, -22.0 + 25.0 * t)
+                }
+            };
+
+            for ms in 0..TOTAL_MS {
+                cam_hist[ms] = cam;
+                sent_hist[ms] = sent;
+                let now = start + Duration::from_millis(ms as u64);
+                if ms >= DELAY_MS && (ms - DELAY_MS) % FRAME_MS == 0 {
+                    let cap = ms - DELAY_MS;
+                    let cam_c = cam_hist[cap];
+                    let tw = target_at(cap);
+                    let true_err = Point::new(tw.x - cam_c.x, tw.y - cam_c.y);
+                    render_scene(&mut rgb, cam_c, true_err);
+                    let n = [0.0f32, 1.0, -0.8, 0.5, -1.0, 0.7][cap / FRAME_MS % 6] * jitter;
+                    let obs_err = Point::new(true_err.x + n, true_err.y - n * 0.7);
+                    let vis_ms = cap.saturating_sub(5);
+                    let vis_sent = SentCounts::from_xy(sent_hist[vis_ms].0, sent_hist[vis_ms].1);
+                    let (cpp, vel) = kinematics.update(
+                        &rgb,
+                        SIDE,
+                        start + Duration::from_millis(cap as u64),
+                        vis_sent,
+                        Some(obs_err),
+                        false,
+                        true,
+                    );
+                    latest_snap = Some(SharedSnapshot {
+                        frame_seq: (ms / FRAME_MS) as u64 + 1,
+                        sampled_at: start + Duration::from_millis(cap as u64),
+                        sent_at_sample: vis_sent,
+                        target: Some(ObservationTarget {
+                            error_px: obs_err,
+                            counts_per_px: cpp,
+                            full_width: 2560,
+                            velocity_px_s: vel,
+                            firing_drift_px_s: 0.0,
+                        }),
+                        invalidate: false,
+                    });
+                }
+                match frames.update(latest_snap, now) {
+                    ControlUpdate::Observe(t, s, age) => {
+                        let since = SentCounts::from_xy(sent.0, sent.1).since(s);
+                        curve.observe_frame(t, since, age.as_micros() as i64).unwrap();
+                    }
+                    ControlUpdate::Clear => curve.unavailable(),
+                    ControlUpdate::Keep => {}
+                }
+                let (dx, dy) = curve.step_1ms().unwrap();
+                sent.0 += dx;
+                sent.1 += dy;
+                let lag_counts = if ms >= HID_LAG_MS {
+                    let vm = ms - HID_LAG_MS;
+                    (sent_hist[vm].0 - sent_hist[vm.saturating_sub(1)].0,
+                     sent_hist[vm].1 - sent_hist[vm.saturating_sub(1)].1)
+                } else {
+                    (0, 0)
+                };
+                cam.x += lag_counts.0 as f32 / true_cpp;
+                cam.y += lag_counts.1 as f32 / true_cpp;
+                if ms >= 400 {
+                    errs.push(target_at(ms).dist(cam));
+                    let sx = dx.signum();
+                    if sx != 0 && prev_sx != 0 && sx != prev_sx {
+                        flips += 1;
+                    }
+                    if sx != 0 {
+                        prev_sx = sx;
+                    }
+                }
+            }
+            let rms = (errs.iter().map(|v| v * v).sum::<f32>() / errs.len() as f32).sqrt();
+            errs.sort_by(f32::total_cmp);
+            let p95 = errs[errs.len() * 95 / 100];
+            let max = *errs.last().unwrap();
+            let final_cpp = kinematics.counts_per_px();
+            eprintln!(
+                "{name:22}: rms={rms:5.2}px p95={p95:5.2}px max={max:5.2}px flips={flips:2} cpp=({:.2},{:.2})",
+                final_cpp.x, final_cpp.y
+            );
+            if !moving {
+                assert!(rms <= 2.2, "{name}: sitting RMS too high ({rms:.2}px)");
+                assert!(p95 <= 4.5, "{name}: sitting p95 too high ({p95:.2}px)");
+                assert!(flips <= 4, "{name}: excessive reversals ({flips})");
+            } else {
+                assert!(rms <= 5.5, "{name}: moving/stop/reverse RMS too high ({rms:.2}px)");
+                assert!(p95 <= 9.5, "{name}: moving/stop/reverse p95 too high ({p95:.2}px)");
+            }
+        }
+    }
+
     fn replay_detector_side() -> usize {
         let Ok(value) = std::env::var("PC2_REPLAY_MODEL_SIDE") else {
             return 256;
