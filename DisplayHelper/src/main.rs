@@ -149,6 +149,7 @@ fn main() {
             std::process::exit(1);
         }
     };
+    let rate_hint = sender.spawn_rate_listener(&RUNNING).ok();
 
     let mut capturer = loop {
         if !RUNNING.load(Ordering::Relaxed) {
@@ -166,41 +167,56 @@ fn main() {
     let mut rgb_buf = vec![0u8; raw_bytes];
     let (fw, fh) = capturer.full_dimensions();
     log::line(format_args!(
-        "Display helper ready | {}x{} source, {}x{} @ {} Hz",
+        "Display helper ready | {}x{} source, {}x{} @ {}/{} Hz",
         fw,
         fh,
         cfg.side,
         cfg.side,
+        cfg.idle_fps,
         cfg.target_fps
     ));
 
-    let frame_period = Duration::from_secs_f64(1.0 / cfg.target_fps as f64);
     let epoch = Instant::now();
     let mut seq = 0u64;
     let mut next_tick = Instant::now();
     let mut last_send = Instant::now();
+    let mut was_high = false;
 
     while RUNNING.load(Ordering::Relaxed) {
         if stop_requested() {
             break;
         }
         let now = Instant::now();
+        let high = rate_hint.as_ref().is_some_and(|h| h.is_high(now));
+        let fps = if high { cfg.target_fps } else { cfg.idle_fps };
+        let frame_period = Duration::from_secs_f64(1.0 / fps as f64);
+
+        if high != was_high {
+            next_tick = if seq == 0 {
+                now
+            } else if high {
+                (last_send + frame_period).min(next_tick)
+            } else {
+                last_send + frame_period
+            };
+            was_high = high;
+        }
         if now < next_tick {
-            std::thread::sleep(next_tick - now);
+            std::thread::park_timeout((next_tick - now).min(Duration::from_millis(100)));
+            continue;
         }
         next_tick += frame_period;
         if Instant::now() > next_tick + frame_period {
             next_tick = Instant::now() + frame_period;
         }
 
-        let wait_ms = ((frame_period.as_millis() as u32) / 2).clamp(2, 16);
+        let wait_ms = if seq == 0 { 16 } else { 4 };
         let sampled_at = match capturer.capture_center(wait_ms, &mut rgb_buf) {
             Ok(CaptureStatus::Updated(time)) => time,
             Ok(CaptureStatus::Unchanged) => {
-                if seq == 0 || last_send.elapsed() < Duration::from_millis(100) {
+                if seq == 0 {
                     continue;
                 }
-                // The unchanged image also describes the current desktop.
                 Instant::now()
             }
             Err(e) => {

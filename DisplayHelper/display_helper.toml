@@ -8,7 +8,10 @@ port = 29736
 # Frame side length in pixels (must match the display host input size):
 side = 256
 
-# Maximum refresh rate in Hz:
+# Standby refresh rate in Hz:
+idle_fps = 15
+
+# Active refresh rate in Hz:
 target_fps = 30
 
 # Output quality (50-100):

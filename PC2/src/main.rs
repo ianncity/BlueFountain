@@ -718,6 +718,7 @@ fn main() {
     );
 
     // Thread 1: Dedicated UDP receive & JPEG decode (overlaps cleanly with iGPU inference).
+    let ctrl_pace = receiver.pace_feedback();
     let rx_mailbox = Arc::clone(&mailbox);
     let rx_telemetry = Arc::clone(&telemetry);
     let rx_shared = Arc::clone(&shared);
@@ -801,6 +802,7 @@ fn main() {
                     frames = ControlFrames::default();
                     awaiting_move_from = None;
                 }
+                ctrl_pace.sync(false, Instant::now());
                 ctrl_telemetry.record_control_idle(ctrl_makcu.is_firing(), ctrl_makcu.is_connected());
                 thread::sleep(Duration::from_millis(4));
                 next_tick = Instant::now() + tick;
@@ -823,6 +825,7 @@ fn main() {
             let Some(opened_at) = gate.opened_at else {
                 continue;
             };
+            ctrl_pace.sync(true, Instant::now());
             if !was_gated || gate.epoch != active_gate_epoch {
                 curve.reset();
                 was_gated = true;

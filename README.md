@@ -6,7 +6,7 @@ Dual-PC real-time vision, stateless per-frame target selection, ABCurves motion 
 
 - **`release/`** — Ready-to-run binary bundles committed directly in the repo (`release/DisplayHelper/`, `release/PC2/` for Windows, and `release/PC2-ubuntu/` for Ubuntu 24.04+ x86_64) containing compiled binaries, shared libraries, configs, `abcurves_models/`, and `model/detector.onnx`.
 - **`DisplayHelper/`** — Game-PC display helper (`display_helper.exe`, ~240 KB standalone).
-  - DXGI Desktop Duplication (`IDXGIOutput5::DuplicateOutput1` / `IDXGIOutputDuplication`), center `256×256` crop, `4:4:4` JPEG (`quality = 90`) MTU-safe `"BF02"` UDP chunks with XOR parity FEC.
+  - DXGI Desktop Duplication (`IDXGIOutput5::DuplicateOutput1` / `IDXGIOutputDuplication`), center `256×256` crop, `4:4:4` JPEG (`quality = 90`) MTU-safe `"BF02"` UDP chunks with XOR parity FEC, and adaptive `15 Hz` standby / `30 Hz` gate-open pacing via PC2 `"BFP1"` hints.
   - Strictly RAM-only: zero disk writes, zero overlays/hooks, zero mouse/input crates or APIs.
 - **`PC2/`** — Cross-platform inference & control host (`pc2_controller.exe` on Windows, `pc2_controller` on Ubuntu Linux).
   - Prevents OS sleep on Windows (`SetThreadExecutionState`) and sets 1 ns timer slack on Linux (`PR_SET_TIMERSLACK`).

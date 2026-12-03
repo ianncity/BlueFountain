@@ -6,6 +6,7 @@ use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
 use std::os::fd::AsRawFd;
 #[cfg(windows)]
 use std::os::windows::io::AsRawSocket;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 #[cfg(windows)]
@@ -16,9 +17,11 @@ use zune_core::options::DecoderOptions;
 use zune_jpeg::JpegDecoder;
 
 pub const MAGIC: [u8; 4] = *b"BF02";
+pub const PACE_MAGIC: [u8; 4] = *b"BFP1";
 pub const DISCOVER_QUERY: &[u8] = b"BFD1?";
 pub const DISCOVER_REPLY: &[u8] = b"BFD1!";
 pub const DISCOVER_MULTICAST: Ipv4Addr = Ipv4Addr::new(239, 255, 77, 88);
+const PACE_REFRESH_INTERVAL: Duration = Duration::from_millis(250);
 
 pub const HEADER_BYTES: usize = 36;
 pub const MAX_DATAGRAM_BYTES: usize = 1400;
@@ -196,6 +199,53 @@ impl FrameSlot {
     }
 }
 
+/// Sends tiny `"BFP1"` active/standby rate hints back to the latest frame sender over UDP.
+pub struct PaceFeedback {
+    socket: UdpSocket,
+    peer: Mutex<Option<SocketAddr>>,
+    last_sent: Mutex<Option<(bool, Instant)>>,
+}
+
+impl PaceFeedback {
+    fn new(socket: UdpSocket) -> Self {
+        Self {
+            socket,
+            peer: Mutex::new(None),
+            last_sent: Mutex::new(None),
+        }
+    }
+
+    fn note_peer(&self, addr: SocketAddr) {
+        let mut peer = self.peer.lock().unwrap();
+        if *peer != Some(addr) {
+            *peer = Some(addr);
+            *self.last_sent.lock().unwrap() = None;
+        }
+    }
+
+    /// Notifies the sender immediately on active/standby transitions and periodically while active.
+    pub fn sync(&self, active: bool, now: Instant) {
+        let Some(peer) = *self.peer.lock().unwrap() else {
+            return;
+        };
+        let mut last = self.last_sent.lock().unwrap();
+        let due = match *last {
+            Some((was_active, at)) => {
+                was_active != active
+                    || (active && now.saturating_duration_since(at) >= PACE_REFRESH_INTERVAL)
+            }
+            None => active,
+        };
+        if !due {
+            return;
+        }
+        let pkt = [PACE_MAGIC[0], PACE_MAGIC[1], PACE_MAGIC[2], PACE_MAGIC[3], u8::from(active)];
+        if self.socket.send_to(&pkt, peer).is_ok() {
+            *last = Some((active, now));
+        }
+    }
+}
+
 /// Reassembles UDP datagrams into the newest complete RGB frame in pre-allocated RAM.
 pub struct UdpFrameReceiver {
     socket: UdpSocket,
@@ -207,6 +257,7 @@ pub struct UdpFrameReceiver {
     restart_low_seq_streak: u32,
     touch_counter: u64,
     counters: NetCounters,
+    pace: Arc<PaceFeedback>,
 }
 
 impl UdpFrameReceiver {
@@ -216,6 +267,7 @@ impl UdpFrameReceiver {
         set_recv_buffer_size(&socket, 4 * 1024 * 1024);
         let _ = socket.join_multicast_v4(&DISCOVER_MULTICAST, &Ipv4Addr::UNSPECIFIED);
         socket.set_read_timeout(Some(Duration::from_millis(20)))?;
+        let pace_socket = socket.try_clone()?;
         let raw_cap = (side * side * 3) as usize + 65_536;
         let slots = (0..SLOTS).map(|_| FrameSlot::with_capacity(raw_cap)).collect();
         Ok(Self {
@@ -228,7 +280,12 @@ impl UdpFrameReceiver {
             restart_low_seq_streak: 0,
             touch_counter: 0,
             counters: NetCounters::default(),
+            pace: Arc::new(PaceFeedback::new(pace_socket)),
         })
+    }
+
+    pub fn pace_feedback(&self) -> Arc<PaceFeedback> {
+        Arc::clone(&self.pace)
     }
 
     /// Returns and resets network diagnostic counters (`discoveries`, `fec`, `drops`, `decode_errors`).
@@ -281,7 +338,9 @@ impl UdpFrameReceiver {
             self.counters.discoveries = self.counters.discoveries.saturating_add(1);
             return;
         }
-        self.assemble_packet(len);
+        if self.assemble_packet(len).is_some() {
+            self.pace.note_peer(peer);
+        }
     }
 
     #[cfg(test)]
@@ -1358,5 +1417,30 @@ mod tests {
         };
         let out = crate::classify::select_target(side as u32, &target_cfg, &det_cfg, &d1);
         assert!(out.is_some(), "graded decoded JPEG frame must select target cleanly");
+    }
+
+    #[test]
+    fn pace_feedback_tracks_bf02_sender_and_emits_bfp1_hints() {
+        let mut rx = UdpFrameReceiver::bind("127.0.0.1:0", 256).unwrap();
+        let pace = rx.pace_feedback();
+        let rx_addr = rx.local_addr().unwrap();
+
+        let peer_sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        peer_sock.set_read_timeout(Some(Duration::from_millis(200))).unwrap();
+        let pkt = build_pkt(1, 256, 128, 0, 1, FLAG_JPEG, b"abc");
+        peer_sock.send_to(&pkt, rx_addr).unwrap();
+
+        let mut rgb = vec![0u8; 256 * 256 * 3];
+        let _ = rx.recv_latest(&mut rgb);
+
+        let now = Instant::now();
+        pace.sync(true, now);
+        let mut reply = [0u8; 16];
+        let (n, _) = peer_sock.recv_from(&mut reply).unwrap();
+        assert_eq!(&reply[..n], b"BFP1\x01");
+
+        pace.sync(false, now + Duration::from_millis(5));
+        let (n, _) = peer_sock.recv_from(&mut reply).unwrap();
+        assert_eq!(&reply[..n], b"BFP1\x00");
     }
 }

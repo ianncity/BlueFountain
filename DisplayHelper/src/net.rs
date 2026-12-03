@@ -2,12 +2,18 @@
 
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use jpeg_encoder::{ColorType, Encoder, SamplingFactor};
 
 /// Wire magic identifying BlueFountain v2 frame/FEC chunks (`"BF02"`).
 pub const MAGIC: [u8; 4] = *b"BF02";
+/// Wire magic for host rate hint (`"BFP1"` + mode byte `0|1`).
+pub const PACE_MAGIC: [u8; 4] = *b"BFP1";
+const PACE_HOLD_US: u64 = 1_000_000;
 /// Discovery probe / reply markers.
 pub const DISCOVER_QUERY: &[u8] = b"BFD1?";
 pub const DISCOVER_REPLY: &[u8] = b"BFD1!";
@@ -47,6 +53,44 @@ pub struct UdpFrameSender {
     parity: Vec<u8>,
 }
 
+/// Active/standby refresh rate state driven by host feedback packets.
+pub struct RateHint {
+    epoch: Instant,
+    high_until_us: AtomicU64,
+    wake_thread: thread::Thread,
+}
+
+impl RateHint {
+    fn new(wake_thread: thread::Thread) -> Self {
+        Self {
+            epoch: Instant::now(),
+            high_until_us: AtomicU64::new(0),
+            wake_thread,
+        }
+    }
+
+    pub fn is_high(&self, now: Instant) -> bool {
+        let now_us = now.saturating_duration_since(self.epoch).as_micros() as u64;
+        now_us < self.high_until_us.load(Ordering::Acquire)
+    }
+
+    pub fn apply_packet(&self, pkt: &[u8], now: Instant) {
+        if pkt.len() < 5 || &pkt[..4] != &PACE_MAGIC {
+            return;
+        }
+        if pkt[4] != 0 {
+            let now_us = now.saturating_duration_since(self.epoch).as_micros() as u64;
+            let until_us = now_us.saturating_add(PACE_HOLD_US).max(1);
+            let prev = self.high_until_us.swap(until_us, Ordering::AcqRel);
+            if prev <= now_us {
+                self.wake_thread.unpark();
+            }
+        } else {
+            self.high_until_us.store(0, Ordering::Release);
+        }
+    }
+}
+
 impl UdpFrameSender {
     /// Creates a connected UDP sender targeting `peer_addr`.
     pub fn connect_addr(peer_addr: SocketAddr, max_raw_bytes: usize) -> io::Result<Self> {
@@ -59,6 +103,27 @@ impl UdpFrameSender {
             packet: Vec::with_capacity(MAX_DATAGRAM_BYTES),
             parity: vec![0u8; CHUNK_DATA_BYTES],
         })
+    }
+
+    /// Listens on the connected UDP socket for host refresh-rate hints without altering `send_frame` blocking behavior.
+    pub fn spawn_rate_listener(&self, running: &'static AtomicBool) -> io::Result<Arc<RateHint>> {
+        let sock = self.socket.try_clone()?;
+        sock.set_read_timeout(Some(Duration::from_millis(200)))?;
+        let hint = Arc::new(RateHint::new(thread::current()));
+        let bg = Arc::clone(&hint);
+        thread::spawn(move || {
+            let mut buf = [0u8; 64];
+            while running.load(Ordering::Relaxed) {
+                match sock.recv(&mut buf) {
+                    Ok(n) => bg.apply_packet(&buf[..n], Instant::now()),
+                    Err(e)
+                        if e.kind() == io::ErrorKind::WouldBlock
+                            || e.kind() == io::ErrorKind::TimedOut => {}
+                    Err(_) => thread::sleep(Duration::from_millis(20)),
+                }
+            }
+        });
+        Ok(hint)
     }
 
     /// Encodes `rgb` as JPEG 4:4:4 in RAM and transmits data chunks + 1 XOR parity packet per 16-chunk block.
@@ -351,5 +416,49 @@ mod tests {
         let flags = u16::from_le_bytes(pkt[30..32].try_into().unwrap());
         assert_ne!(flags & FLAG_JPEG, 0);
         assert!(u128::from(flags >> FRAME_AGE_SHIFT) * FRAME_AGE_UNIT_US >= 4000);
+    }
+
+    #[test]
+    fn rate_hint_switches_on_bfp1_packets_and_expires() {
+        let rx = UdpSocket::bind("127.0.0.1:0").unwrap();
+        rx.set_read_timeout(Some(Duration::from_millis(200))).unwrap();
+        let addr = rx.local_addr().unwrap();
+        let mut sender = UdpFrameSender::connect_addr(addr, 1024).unwrap();
+        static TEST_RUN: AtomicBool = AtomicBool::new(true);
+        let hint = sender.spawn_rate_listener(&TEST_RUN).unwrap();
+
+        let now = Instant::now();
+        assert!(!hint.is_high(now));
+
+        // Send a dummy packet so `rx` learns `sender`'s bound socket address.
+        let mut pkt = vec![0u8; MAX_DATAGRAM_BYTES + 16];
+        sender
+            .send_frame(
+                FrameMeta { seq: 1, timestamp_us: 1, full_width: 64, full_height: 64, side: 64 },
+                &vec![0u8; 64 * 64 * 3],
+                90,
+                now,
+            )
+            .unwrap();
+        let (_, peer) = rx.recv_from(&mut pkt).unwrap();
+
+        rx.send_to(b"BFP1\x01", peer).unwrap();
+        for _ in 0..20 {
+            if hint.is_high(Instant::now()) {
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(hint.is_high(Instant::now()));
+
+        rx.send_to(b"BFP1\x00", peer).unwrap();
+        for _ in 0..20 {
+            if !hint.is_high(Instant::now()) {
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!hint.is_high(Instant::now()));
+        TEST_RUN.store(false, Ordering::Relaxed);
     }
 }

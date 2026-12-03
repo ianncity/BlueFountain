@@ -12,7 +12,9 @@ pub struct Config {
     pub port: u16,
     /// Square frame side length in pixels.
     pub side: u32,
-    /// Target refresh rate in frames per second.
+    /// Standby refresh rate in frames per second.
+    pub idle_fps: u32,
+    /// Active refresh rate in frames per second.
     pub target_fps: u32,
     /// JPEG 4:4:4 quality level (`50..=100`).
     pub quality: u8,
@@ -28,6 +30,7 @@ impl Default for Config {
             peer_addr: "auto".to_owned(),
             port: 29736,
             side: 256,
+            idle_fps: 15,
             target_fps: 30,
             quality: 90,
             display: 0,
@@ -49,6 +52,7 @@ impl Config {
         cfg.apply_args(std::env::args().skip(1));
         cfg.side = cfg.side.clamp(64, 2048);
         cfg.target_fps = cfg.target_fps.clamp(1, 240);
+        cfg.idle_fps = cfg.idle_fps.clamp(1, cfg.target_fps);
         cfg.quality = cfg.quality.clamp(50, 100);
         cfg
     }
@@ -76,6 +80,11 @@ impl Config {
                 "target_fps" => {
                     if let Ok(n) = val.parse::<u32>() {
                         self.target_fps = n;
+                    }
+                }
+                "idle_fps" => {
+                    if let Ok(n) = val.parse::<u32>() {
+                        self.idle_fps = n;
                     }
                 }
                 "quality" => {
@@ -115,6 +124,11 @@ impl Config {
                 "--fps" => {
                     if let Some(v) = iter.next().and_then(|s| s.parse().ok()) {
                         self.target_fps = v;
+                    }
+                }
+                "--idle-fps" => {
+                    if let Some(v) = iter.next().and_then(|s| s.parse().ok()) {
+                        self.idle_fps = v;
                     }
                 }
                 "--quality" => {
@@ -158,6 +172,7 @@ mod tests {
     fn parses_config_text_and_cli_overrides() {
         let mut cfg = Config::default();
         assert_eq!(cfg.peer_addr, "auto");
+        assert_eq!(cfg.idle_fps, 15);
         assert_eq!(cfg.target_fps, 30);
         cfg.apply_text(
             r#"
@@ -165,6 +180,7 @@ mod tests {
             peer_addr = "10.0.0.2:30000"
             port = 29736
             side = 256
+            idle_fps = 12
             target_fps = 45
             quality = 88
             display = 1
@@ -173,6 +189,7 @@ mod tests {
         );
         assert_eq!(cfg.peer_addr, "10.0.0.2:30000");
         assert_eq!(cfg.side, 256);
+        assert_eq!(cfg.idle_fps, 12);
         assert_eq!(cfg.target_fps, 45);
         assert_eq!(cfg.quality, 88);
         assert_eq!(cfg.display, 1);
@@ -181,12 +198,15 @@ mod tests {
         cfg.apply_args([
             "--peer".into(),
             "10.0.0.5:29736".into(),
+            "--idle-fps".into(),
+            "20".into(),
             "--fps".into(),
             "90".into(),
             "--quality".into(),
             "92".into(),
         ]);
         assert_eq!(cfg.peer_addr, "10.0.0.5:29736");
+        assert_eq!(cfg.idle_fps, 20);
         assert_eq!(cfg.target_fps, 90);
         assert_eq!(cfg.quality, 92);
         assert!(cfg.log);
