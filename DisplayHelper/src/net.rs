@@ -249,7 +249,7 @@ mod tests {
             timestamp_us: 123_456,
             full_width: 2560,
             full_height: 1440,
-            side: 736,
+            side: 256,
         };
         let raw = vec![127u8; 4096];
         let mut scratch = Vec::new();
@@ -264,7 +264,7 @@ mod tests {
         assert_eq!(u64::from_le_bytes(pkt[4..12].try_into().unwrap()), 42);
         assert_eq!(u16::from_le_bytes(pkt[20..22].try_into().unwrap()), 2560);
         assert_eq!(u16::from_le_bytes(pkt[22..24].try_into().unwrap()), 1440);
-        assert_eq!(u16::from_le_bytes(pkt[24..26].try_into().unwrap()), 736);
+        assert_eq!(u16::from_le_bytes(pkt[24..26].try_into().unwrap()), 256);
         assert_eq!(
             u32::from_le_bytes(pkt[32..36].try_into().unwrap()),
             compressed.len() as u32
@@ -292,8 +292,8 @@ mod tests {
     }
 
     #[test]
-    fn jpeg_444_encodes_736_scene_compactly_and_sends_bf02_chunks() {
-        let side = 736usize;
+    fn jpeg_444_encodes_256_scene_compactly_and_sends_bf02_chunks() {
+        let side = 256usize;
         let mut rgb = vec![0u8; side * side * 3];
         for y in 0..side {
             for x in 0..side {
@@ -306,8 +306,8 @@ mod tests {
             }
         }
         // Paint crisp 1px-sharp red/cyan edges to verify 4:4:4 fidelity and compact chunking.
-        for y in 300..360 {
-            for x in 340..390 {
+        for y in 90..150 {
+            for x in 100..150 {
                 let i = (y * side + x) * 3;
                 rgb[i] = 235;
                 rgb[i + 1] = 28;
@@ -323,11 +323,11 @@ mod tests {
         let avg_ms = t0.elapsed().as_secs_f64() * 1000.0 / 10.0;
         let chunks = encoded.len().div_ceil(CHUNK_DATA_BYTES);
         eprintln!(
-            "JPEG 4:4:4 Q90 736x736: {} bytes ({} chunks) | encode avg: {avg_ms:.2} ms",
+            "JPEG 4:4:4 Q90 256x256: {} bytes ({} chunks) | encode avg: {avg_ms:.2} ms",
             encoded.len(),
             chunks
         );
-        assert!(encoded.len() > 4_000 && encoded.len() < 160_000);
+        assert!(encoded.len() > 1_000 && encoded.len() < 160_000);
 
         let rx = UdpSocket::bind("127.0.0.1:0").unwrap();
         rx.set_read_timeout(Some(Duration::from_millis(200))).unwrap();

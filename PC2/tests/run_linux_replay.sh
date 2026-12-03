@@ -50,7 +50,7 @@ run_report() {
     local -a replay=(./pc2_replay --exact --include-ignored --nocapture --test-threads=1)
     run_test "CPU precision and thread counts" "${replay[@]}" classify::tests::recorded_cpu_inference_profiles
     local side
-    for side in 640 512 448; do
+    for side in 256; do
         run_test "$side px recorded accuracy" env PC2_REPLAY_MODEL_SIDE="$side" \
             "${replay[@]}" net::tests::recorded_frames_reach_abcurves_only_for_living_targets
         run_test "$side px 30 Hz latency" env PC2_REPLAY_MODEL_SIDE="$side" PC2_REPLAY_ENFORCE_BUDGET=1 \

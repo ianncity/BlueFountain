@@ -1,7 +1,7 @@
 [network]
 # Local UDP listen address for frames coming from PC1:
 listen_addr = "0.0.0.0:29736"
-side = 736
+side = 256
 
 [conditioning]
 # PC2-only RAM image conditioning applied before GPU ONNX inference:
@@ -10,7 +10,7 @@ contrast = 1.15         # Moderate local/global contrast boost (1.0 = neutral)
 saturation = 1.22       # Moderate saturation boost (1.0 = neutral)
 
 [detection]
-model_path = "model/detector_640.onnx"
+model_path = "model/detector_256.onnx"
 base_conf = 0.32
 relaxed_conf = 0.28
 relax_frames = 8
@@ -20,20 +20,13 @@ head_frac = 0.14
 torso_frac = 0.34
 legs_frac = 0.72
 
-[memory]
-# Per-tracklet 10-frame temporal memory & targeting:
-history_len = 10
-miss_expire_frames = 6
-kill_lock_frames = 12
-dead_lock_frames = 5
-# Closest-visible-part -> head migration duration in milliseconds (humanlike ~150-200 ms):
-step_up_ms = 175
-# Maximum target acquisition radius from center crosshair (320 px radius = 640x640 circle):
-max_acquire_px = 320.0
-# Initial counts-per-pixel seed (auto-adapts continuously in X and Y from pan feedback):
-init_counts_per_px = 1.15
-# To use a measured scale, specify HID counts per pixel separately for X and Y:
-# fixed_counts_per_px = [1.15, 1.15]
+[targeting]
+# Maximum target acquisition radius from center crosshair (64 px radius = 128x128 circle):
+max_acquire_px = 64.0
+# HID counts per capture pixel [x, y]:
+counts_per_px = [1.15, 1.15]
+# Disable tracking for N ms whenever the model detects a "kill" box:
+kill_disable_ms = 1000
 
 [curve]
 # ABCurves commitment interval in milliseconds (8, 16, or 32):

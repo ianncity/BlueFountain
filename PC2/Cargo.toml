@@ -2,7 +2,7 @@
 name = "pc2_controller"
 version = "0.1.0"
 edition = "2024"
-description = "Dual-PC inference, 10-frame memory, ABCurves motion planner, and Medius HID controller"
+description = "Dual-PC inference, ABCurves motion planner, and Medius HID controller"
 
 [workspace]
 

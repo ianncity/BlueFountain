@@ -1,5 +1,5 @@
 //! High-speed PC2 RAM-only image conditioning tuned for low-power laptop CPUs:
-//! - Optional single-pass fused downscale (`736->640`) + LUT contrast + Q8 Rec.601 saturation
+//! - Optional single-pass fused resize (`src->dst`) + LUT contrast + Q8 Rec.601 saturation
 //! - Branchless planar 5-tap Contrast Adaptive Sharpening vectorizable under SSE2/SSE4.2/AVX2
 //! - Direct output to target model tensor layout (`f16` or `f32` NCHW via `[T; 256]` LUT)
 
@@ -316,11 +316,10 @@ fn resize_grade_rgb_to_planes(
         let dr = &mut pr[dst_row..dst_row + dst_side];
         let dg = &mut pg[dst_row..dst_row + dst_side];
         let db = &mut pb[dst_row..dst_row + dst_side];
+        let (pixels, _) = vslice.as_chunks::<3>();
         for ((xs, r), (g, b)) in x_lut.iter().zip(dr.iter_mut()).zip(dg.iter_mut().zip(db.iter_mut())) {
-            let x0 = xs.i0 * 3;
-            let x1 = xs.i1 * 3;
-            let left = &vslice[x0..x0 + 3];
-            let right = &vslice[x1..x1 + 3];
+            let left = &pixels[xs.i0];
+            let right = &pixels[xs.i1];
             let wx0 = xs.w0_q8 as u16;
             let wx1 = xs.w1_q8 as u16;
             *r = ((left[0] as u16 * wx0 + right[0] as u16 * wx1 + 128) >> 8) as u8;
@@ -400,6 +399,54 @@ fn map_row_via_lut<T: Copy>(src: &[u8], dst: &mut [T], lut: &[T; 256]) {
     }
 }
 
+fn sharpen_samples_scalar(rows: [&[u8]; 5], weights: &[i16], dst: &mut [u8], start: usize) {
+    let [center, up, down, left, right] = rows;
+    for x in start..dst.len() {
+        let mid = i32::from(center[x]);
+        let ring = i32::from(up[x]) + i32::from(down[x]) + i32::from(left[x]) + i32::from(right[x]);
+        let sharp = mid + (((4 * mid - ring) * i32::from(weights[x])) >> 8);
+        dst[x] = sharp.clamp(0, 255) as u8;
+    }
+}
+
+#[inline]
+fn sharpen_samples(rows: [&[u8]; 5], weights: &[i16], dst: &mut [u8]) {
+    #[cfg(target_arch = "x86_64")]
+    let start = {
+        use std::arch::x86_64::*;
+
+        let end = dst.len() / 8 * 8;
+        // SSE2 is part of x86-64. The caller supplies one byte in each row and
+        // one weight for every destination pixel, including each complete block.
+        assert!(rows.iter().all(|row| row.len() >= dst.len()) && weights.len() >= dst.len());
+        unsafe {
+            let zero = _mm_setzero_si128();
+            for x in (0..end).step_by(8) {
+                let load = |row: &[u8]| {
+                    _mm_unpacklo_epi8(_mm_loadl_epi64(row.as_ptr().add(x).cast()), zero)
+                };
+                let mid = load(rows[0]);
+                let ring = _mm_add_epi16(
+                    _mm_add_epi16(load(rows[1]), load(rows[2])),
+                    _mm_add_epi16(load(rows[3]), load(rows[4])),
+                );
+                let delta = _mm_sub_epi16(_mm_slli_epi16::<2>(mid), ring);
+                let w = _mm_loadu_si128(weights.as_ptr().add(x).cast());
+                // Combine both halves of the signed product before the Q8 shift.
+                let lo = _mm_mullo_epi16(delta, w);
+                let hi = _mm_mulhi_epi16(delta, w);
+                let correction = _mm_or_si128(_mm_srli_epi16::<8>(lo), _mm_slli_epi16::<8>(hi));
+                let pixels = _mm_packus_epi16(_mm_add_epi16(mid, correction), zero);
+                _mm_storel_epi64(dst.as_mut_ptr().add(x).cast(), pixels);
+            }
+        }
+        end
+    };
+    #[cfg(not(target_arch = "x86_64"))]
+    let start = 0;
+    sharpen_samples_scalar(rows, weights, dst, start);
+}
+
 #[allow(clippy::too_many_arguments)]
 fn cas_plane_row_to_nchw<T: Copy>(
     src: &[u8],
@@ -425,12 +472,7 @@ fn cas_plane_row_to_nchw<T: Copy>(
     let w_sl = &w_row[..n];
     let l_sl = &mut line_u8[..n];
 
-    for x in 0..n {
-        let mc = pc[x] as i32;
-        let ring = pu[x] as i32 + pd[x] as i32 + pl[x] as i32 + pr[x] as i32;
-        let sharp = mc + (((4 * mc - ring) * w_sl[x] as i32) >> 8);
-        l_sl[x] = sharp.clamp(0, 255) as u8;
-    }
+    sharpen_samples([pc, pu, pd, pl, pr], w_sl, l_sl);
     map_row_via_lut(l_sl, &mut drow[1..1 + n], norm_lut);
 }
 
@@ -714,7 +756,7 @@ mod tests {
             assert!((nchw[2 * plane + i] - lut[ref_rgb[i * 3 + 2] as usize]).abs() <= tol);
         }
 
-        // Downscale 736 -> 640 output stays strictly finite in [0, 1].
+        // Downscale output stays strictly finite in [0, 1].
         let src_side = 32;
         let dst_side = 16;
         let x_lut = build_axis_lut(src_side, dst_side);
@@ -830,5 +872,23 @@ mod tests {
             "grade::prepare_nchw 736->640 f16 avg: {fused_ms:.2} ms (no_cas: {no_cas_ms:.2} ms)"
         );
         assert!(fused_ms < 10.0, "fused prepare too slow: {fused_ms:.2} ms");
+    }
+    #[test]
+    fn sharpening_matches_scalar_for_extremes_and_tail() {
+        const N: usize = 1031;
+        let rows: [[u8; N]; 5] = std::array::from_fn(|row| {
+            std::array::from_fn(|x| match x % 4 {
+                0 => u8::from(row == 0) * 255,
+                1 => u8::from(row != 0) * 255,
+                _ => ((x * (29 + row * 11) + row * 47) % 256) as u8,
+            })
+        });
+        let rows = rows.each_ref().map(|row| row.as_slice());
+        let weights: [i16; N] = std::array::from_fn(|x| ((x / 4) % 64) as i16);
+        let mut expected = [0; N];
+        let mut actual = [0; N];
+        sharpen_samples_scalar(rows, &weights, &mut expected, 0);
+        sharpen_samples(rows, &weights, &mut actual);
+        assert_eq!(actual, expected);
     }
 }

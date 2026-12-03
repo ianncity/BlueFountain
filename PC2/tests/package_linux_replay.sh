@@ -36,7 +36,7 @@ install -m 755 -- "$test_binary" "$bundle/pc2_replay"
 install -m 755 -- tests/run_linux_replay.sh "$bundle/run-replay.sh"
 install -m 644 -- "$release"/{libonnxruntime.so,libabcurves.so.1,pc2.toml} "$bundle/"
 cp -a -- "$release/abcurves_models" "$bundle/"
-cp -- model/detector_{448,512,640}*.onnx "$bundle/model/"
+cp -- model/detector_256*.onnx "$bundle/model/"
 {
     rustc --version
     getconf GNU_LIBC_VERSION

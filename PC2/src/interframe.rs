@@ -123,22 +123,30 @@ pub struct CameraReference {
 impl CameraReference {
     pub fn new(rgb: &[u8], side: usize, target: Point) -> Self {
         let side_f = side as f32;
+        let target_excl = (side_f * 0.11).clamp(32.0, 80.0);
+        let patch_sep = (side_f * 0.125).clamp(36.0, 90.0);
+        let rect_side = (side_f * 0.05).clamp(18.0, 36.0);
+        let half_rect = rect_side * 0.5;
         let mut candidates = [
             (0.15, 0.18), (0.33, 0.18), (0.58, 0.18), (0.82, 0.18),
             (0.15, 0.32), (0.33, 0.32), (0.58, 0.32), (0.82, 0.32),
             (0.15, 0.47), (0.33, 0.47), (0.58, 0.47), (0.82, 0.47),
         ].map(|(x, y)| {
             let center = Point::new(side_f * x, side_f * y);
-            if center.dist(target) < 80.0 {
+            if center.dist(target) < target_excl {
                 return None;
             }
-            PatchTemplate::new(rgb, side, Rect { x: center.x - 18.0, y: center.y - 18.0, w: 36.0, h: 36.0 })
+            PatchTemplate::new(
+                rgb,
+                side,
+                Rect { x: center.x - half_rect, y: center.y - half_rect, w: rect_side, h: rect_side },
+            )
         });
         candidates.sort_unstable_by_key(|patch| std::cmp::Reverse(patch.map_or(0, |p| p.energy)));
         let mut patches: [Option<PatchTemplate>; 3] = [None; 3];
         let mut len = 0;
         for patch in candidates.into_iter().flatten() {
-            if patches.iter().flatten().all(|p| p.center.dist(patch.center) >= 90.0) {
+            if patches.iter().flatten().all(|p| p.center.dist(patch.center) >= patch_sep) {
                 patches[len] = Some(patch);
                 len += 1;
                 if len == patches.len() {

@@ -1,7 +1,7 @@
 //! PC2 Inference & Control Host (Windows & Ubuntu Linux):
 //! 3 pipelined RAM-only threads optimized for laptop iGPU + multi-hour uptime:
 //! 1) UDP RX thread: non-blocking latest-frame-wins JPEG/XOR-FEC decode into swap buffer
-//! 2) Vision thread: LUT/integer conditioning -> GPU YOLO26 -> 10-frame memory
+//! 2) Vision thread: LUT/integer conditioning -> GPU YOLO26 -> stateless target selection
 //! 3) 1 kHz Control thread: inter-frame predicted ABCurves planning -> 4 Mbaud MAKCU HID
 
 mod classify;
@@ -11,7 +11,6 @@ mod diag;
 mod grade;
 mod interframe;
 mod makcu_out;
-mod memory;
 mod net;
 mod types;
 
@@ -22,14 +21,13 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use classify::Detector;
+use classify::{Detector, FrameDetections, select_target};
 use config::Config;
 use curve::{CurveSession, ObservationTarget};
 use diag::{StaticInfo, Telemetry};
 use grade::GradeWorkspace;
 use interframe::{CameraReference, PatchTemplate};
 use makcu_out::{MakcuBridge, SentCounts};
-use memory::TemporalMemory;
 use net::{ReceivedMeta, UdpFrameReceiver};
 use types::Point;
 
@@ -233,7 +231,9 @@ impl SharedVision {
         let seed = template.zip(source.target).map(|((track_id, template, camera), target)| {
             TrackingSeed { track_id, source, template, camera, target }
         });
-        let same_track = seed.zip(self.seed).is_some_and(|(a, b)| a.track_id == b.track_id);
+        let same_track = seed
+            .zip(self.seed)
+            .is_some_and(|(a, b)| a.track_id == b.track_id);
         if !same_track {
             self.last_match = None;
         }
@@ -323,6 +323,27 @@ impl ControlFrames {
     }
 }
 
+/// Disables target tracking for `duration` whenever any `"kill"` box is detected.
+#[derive(Default)]
+struct KillCooldown {
+    disabled_until: Option<Instant>,
+}
+
+impl KillCooldown {
+    fn is_active(&mut self, dets: &FrameDetections, now: Instant, duration: Duration) -> bool {
+        if !dets.kill_markers.is_empty() && !duration.is_zero() {
+            self.disabled_until = Some(now + duration);
+        }
+        if let Some(until) = self.disabled_until {
+            if now < until {
+                return true;
+            }
+            self.disabled_until = None;
+        }
+        false
+    }
+}
+
 fn next_control_tick(scheduled: Instant, now: Instant, period: Duration) -> Instant {
     let next = scheduled + period;
     if next > now { next } else { now + period }
@@ -406,6 +427,100 @@ mod control_frame_tests {
         ));
         assert!(matches!(
             frames.update(Some(new_snapshot), now + Duration::from_millis(111)),
+            ControlUpdate::Clear
+        ));
+    }
+
+    #[test]
+    fn kill_box_disables_tracking_for_1000ms_and_refreshes_while_visible() {
+        use crate::types::Rect;
+
+        let t0 = Instant::now();
+        let duration = Duration::from_millis(1000);
+        let mut cooldown = KillCooldown::default();
+        let clean = FrameDetections::default();
+        let with_kill = FrameDetections {
+            kill_markers: vec![Rect { x: 118.0, y: 118.0, w: 20.0, h: 20.0 }],
+            ..FrameDetections::default()
+        };
+
+        assert!(!cooldown.is_active(&clean, t0, duration));
+        assert!(cooldown.is_active(&with_kill, t0, duration));
+        assert!(cooldown.is_active(&clean, t0 + Duration::from_millis(999), duration));
+        assert!(cooldown.is_active(&with_kill, t0 + Duration::from_millis(600), duration));
+        assert!(cooldown.is_active(&clean, t0 + Duration::from_millis(1599), duration));
+        assert!(!cooldown.is_active(&clean, t0 + Duration::from_millis(1600), duration));
+        assert!(!cooldown.is_active(&with_kill, t0 + Duration::from_millis(1700), Duration::ZERO));
+    }
+
+    #[test]
+    fn kill_invalidation_clears_seed_last_match_and_active_control() {
+        use crate::types::Rect;
+
+        let side = 256usize;
+        let mut rgb = vec![0u8; side * side * 3];
+        for y in 0..side {
+            for x in 0..side {
+                let v = if ((x / 4) ^ (y / 4)) & 1 == 0 { 220 } else { 30 };
+                let idx = (y * side + x) * 3;
+                rgb[idx] = v;
+                rgb[idx + 1] = v;
+                rgb[idx + 2] = v;
+            }
+        }
+        let head = Rect { x: 118.0, y: 118.0, w: 20.0, h: 20.0 };
+        let template = PatchTemplate::new(&rgb, side, head).expect("textured patch");
+        let camera = CameraReference::new(&rgb, side, template.center);
+        let t0 = Instant::now();
+        let target = ObservationTarget {
+            error_px: Point::new(24.0, -10.0),
+            counts_per_px: Point::new(1.15, 1.15),
+            full_width: 2560,
+            velocity_px_s: Point::default(),
+            firing_drift_px_s: 0.0,
+        };
+        let initial = SharedSnapshot {
+            frame_seq: 0,
+            sampled_at: t0,
+            sent_at_sample: SentCounts::default(),
+            target: Some(target),
+            invalidate: false,
+        };
+
+        let mut vision = SharedVision::default();
+        vision.publish_detection(initial, Some((1, template, camera)));
+        let seed = vision.seed.expect("active tracking seed");
+        assert!(vision.publish_tracking(
+            seed,
+            TrackedFrame {
+                sampled_at: t0 + Duration::from_millis(20),
+                sent_at_sample: SentCounts::default(),
+                center: template.center,
+                camera,
+                target,
+            },
+        ));
+        assert!(vision.has_recent_match_for(1, t0 + Duration::from_millis(10), t0 + Duration::from_millis(30)));
+
+        let mut frames = ControlFrames::default();
+        assert!(matches!(
+            frames.update(vision.latest, t0 + Duration::from_millis(25)),
+            ControlUpdate::Observe(..)
+        ));
+
+        // Kill detection forces an invalidating publish regardless of recent interframe match.
+        let kill_snap = SharedSnapshot {
+            frame_seq: 0,
+            sampled_at: t0 + Duration::from_millis(15),
+            sent_at_sample: SentCounts::default(),
+            target: None,
+            invalidate: true,
+        };
+        vision.publish_detection(kill_snap, None);
+        assert!(vision.seed.is_none());
+        assert!(vision.last_match.is_none());
+        assert!(matches!(
+            frames.update(vision.latest, t0 + Duration::from_millis(35)),
             ControlUpdate::Clear
         ));
     }
@@ -745,18 +860,14 @@ fn main() {
         }
     });
 
-    // Main Thread: RAM conditioning -> GPU YOLO26 -> 10-frame memory.
+    // Main Thread: RAM conditioning -> GPU YOLO26 -> stateless target selection.
     let mut rgb = vec![0u8; raw_bytes];
     let mut grade_ws = GradeWorkspace::new(side);
-    let mut memory = TemporalMemory::new(
-        cfg.network.side,
-        cfg.memory.clone(),
-        cfg.detection.clone(),
-    );
-    let epoch = Instant::now();
-    let mut gate_was_held = false;
-    let mut last_gate_epoch = makcu.gate().epoch;
-    let mut last_frame_counts: Option<SentCounts> = None;
+    let cpp = Point::new(cfg.targeting.counts_per_px[0], cfg.targeting.counts_per_px[1]);
+    let kill_disable = Duration::from_millis(u64::from(cfg.targeting.kill_disable_ms));
+    let mut kill_cooldown = KillCooldown::default();
+    let mut track_id = 0u64;
+    let mut track_active = false;
 
     while RUNNING.load(Ordering::Relaxed) {
         let Some(meta) = mailbox.take_swap(&mut rgb, Duration::from_millis(50)) else {
@@ -765,15 +876,6 @@ fn main() {
         let frame_t0 = Instant::now();
         let sampled_at = meta.estimated_sample_time();
         let sent_at_sample = makcu.sent_at(sampled_at);
-
-        let gate = makcu.gate();
-        let gated = gate.opened_at.is_some();
-        let cur_epoch = gate.epoch;
-        if (!gated && gate_was_held) || cur_epoch.wrapping_sub(last_gate_epoch) >= 2 {
-            memory.reset_on_gate_release();
-        }
-        gate_was_held = gated;
-        last_gate_epoch = cur_epoch;
 
         let t0 = Instant::now();
         if let Err(e) =
@@ -794,45 +896,43 @@ fn main() {
         };
         let i_us = t1.elapsed().as_micros().min(u32::MAX as u128) as u32;
 
-        let ts_us = if meta.sender_ts_us > 0 {
-            meta.sender_ts_us
-        } else {
-            epoch.elapsed().as_micros() as u64
-        };
-        let sent = last_frame_counts
-            .replace(sent_at_sample)
-            .map_or((0, 0), |previous| sent_at_sample.since(previous));
-        let aim = memory.update(
-            &rgb,
-            side,
-            ts_us,
-            meta.full_width,
-            meta.full_height,
-            sent,
-            makcu.firing_at_capture(sampled_at),
-            &dets,
-        );
-
-        let target = aim.map(ObservationTarget::from);
-        let confirmed_decoy = aim.is_none() && detector.reports_confirmed_decoy();
-        let template = aim.filter(|_| i_us >= 35_000)
-            .and_then(|aim| {
-                let template = PatchTemplate::new(&rgb, side, aim.head?)?;
+        let kill_disabled = kill_cooldown.is_active(&dets, Instant::now(), kill_disable);
+        let selection = (!kill_disabled)
+            .then(|| select_target(cfg.network.side, &cfg.targeting, &cfg.detection, &dets))
+            .flatten();
+        let target = selection.map(|sel| ObservationTarget {
+            error_px: sel.error_px,
+            counts_per_px: cpp,
+            full_width: meta.full_width,
+            velocity_px_s: Point::default(),
+            firing_drift_px_s: 0.0,
+        });
+        if selection.is_some() && !track_active {
+            track_id = track_id.wrapping_add(1).max(1);
+            track_active = true;
+        }
+        let template = selection
+            .filter(|_| i_us >= 35_000)
+            .and_then(|sel| {
+                let template = PatchTemplate::new(&rgb, side, sel.head?)?;
                 let camera = CameraReference::new(&rgb, side, template.center);
-                Some((aim.track_id, template, camera))
+                Some((track_id, template, camera))
             });
         let snap = SharedSnapshot {
             frame_seq: 0,
             sampled_at,
             sent_at_sample,
             target,
-            invalidate: confirmed_decoy,
+            invalidate: kill_disabled,
         };
-        let reserved_track = if aim.is_none() && !confirmed_decoy { memory.active_track_id() } else { None };
+        let reserved_track = (!kill_disabled && selection.is_none() && track_active).then_some(track_id);
         if let Ok(mut guard) = shared.lock()
             && !reserved_track.is_some_and(|id| guard.has_recent_match_for(id, sampled_at, Instant::now()))
         {
             guard.publish_detection(snap, template);
+            if selection.is_none() {
+                track_active = false;
+            }
         }
 
         let loop_us = frame_t0.elapsed().as_micros().min(u32::MAX as u128) as u32;
@@ -846,9 +946,9 @@ fn main() {
             detector.current_threshold(),
             dets.bodies.len(),
             heads,
-            aim.map(|a| a.track_id),
-            aim.map_or(Point::default(), |a| a.error_px),
-            memory.counts_per_px(),
+            selection.map(|_| track_id),
+            selection.map_or(Point::default(), |s| s.error_px),
+            cpp,
         );
     }
 

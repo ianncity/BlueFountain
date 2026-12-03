@@ -1,6 +1,6 @@
 //! GPU-accelerated ONNX YOLO26 inference (DirectML on Windows; auto-selected OpenVINO GPU/CPU,
 //! WebGPU/Vulkan, XNNPACK, or multi-threaded CPU on Linux) with optional FP16 GPU routing and
-//! bilinear downscale, 6-class NMS, hysteresis thresholding, and body grouping.
+//! bilinear downscale, 5-class NMS, hysteresis thresholding, and body grouping.
 
 #[cfg(not(windows))]
 use std::num::NonZeroUsize;
@@ -18,17 +18,16 @@ use ort::session::Session;
 use ort::session::builder::{GraphOptimizationLevel, SessionBuilder};
 use ort::value::{TensorElementType, TensorRef};
 
-use crate::config::{ConditioningConfig, DetectionConfig};
+use crate::config::{ConditioningConfig, DetectionConfig, TargetingConfig};
 use crate::grade::{AxisSample, GradeWorkspace, build_axis_lut, prepare_nchw};
-use crate::types::Rect;
+use crate::types::{Point, Rect};
 
 pub const HEAD: usize = 0;
 pub const TORSO: usize = 1;
 pub const LEGS: usize = 2;
-pub const ALIBI: usize = 3;
-pub const KILL: usize = 4;
-pub const DEAD: usize = 5;
-pub const TOTAL_CLASSES: usize = 6;
+pub const KILL: usize = 3;
+pub const DEAD: usize = 4;
+pub const TOTAL_CLASSES: usize = 5;
 
 const MAX_DETECTIONS: usize = 300;
 const VISION_BUDGET_US: u64 = 28_000;
@@ -37,9 +36,6 @@ const CPU_CORE_RESERVE_MARGIN_US: u64 = 1_500;
 #[cfg(not(windows))]
 const CPU_INT8_REQUIRED_PERCENT: u64 = 90;
 const NMS_IOU_THRESHOLD: f32 = 0.70;
-const ALIBI_SUPPRESS_IOU: f32 = 0.45;
-const ALIBI_CONTAINMENT_CONF: f32 = 0.55;
-const ALIBI_PART_COVERAGE: f32 = 0.60;
 
 /// Raw class detection kept after NMS.
 #[derive(Clone, Copy, Debug)]
@@ -60,12 +56,75 @@ pub struct BodyCandidate {
     pub score: f32,
 }
 
-/// All parsed detections for a single frame after filtering `alibi` and grouping parts.
+/// All parsed detections for a single frame after grouping body parts.
 #[derive(Clone, Debug, Default)]
 pub struct FrameDetections {
     pub bodies: Vec<BodyCandidate>,
     pub kill_markers: Vec<Rect>,
     pub dead_bodies: Vec<Rect>,
+}
+
+/// Stateless per-frame target selected inside the configured circular FOV.
+#[derive(Clone, Copy, Debug)]
+pub struct TargetSelection {
+    pub error_px: Point,
+    pub head: Option<Rect>,
+}
+
+fn closest_leg(body: &BodyCandidate, reference: Point) -> Option<Rect> {
+    match body.legs_count {
+        0 => None,
+        1 => Some(body.legs[0]),
+        _ => {
+            let d0 = body.legs[0].center().dist(reference);
+            let d1 = body.legs[1].center().dist(reference);
+            Some(if d0 <= d1 { body.legs[0] } else { body.legs[1] })
+        }
+    }
+}
+
+/// Selects the closest living body inside `target_cfg.max_acquire_px` without multi-frame memory.
+pub fn select_target(
+    side: u32,
+    target_cfg: &TargetingConfig,
+    det_cfg: &DetectionConfig,
+    dets: &FrameDetections,
+) -> Option<TargetSelection> {
+    let centre = Point::new(side as f32 * 0.5, side as f32 * 0.5);
+    let mut best: Option<(f32, TargetSelection)> = None;
+
+    for body in &dets.bodies {
+        if dets.dead_bodies.iter().any(|&d| body.bounds.iou(d) >= 0.35) {
+            continue;
+        }
+        let aim_pt = body
+            .head
+            .map(|r| r.center())
+            .or_else(|| body.torso.map(|r| r.center()))
+            .or_else(|| closest_leg(body, centre).map(|r| r.center()))
+            .unwrap_or_else(|| {
+                Point::new(
+                    body.bounds.x + body.bounds.w * 0.5,
+                    body.bounds.y + body.bounds.h * det_cfg.torso_frac,
+                )
+            });
+        let dist = aim_pt.dist(centre);
+        if dist > target_cfg.max_acquire_px {
+            continue;
+        }
+        let cost = dist - body.score * 8.0;
+        if best.is_none_or(|(best_cost, _)| cost < best_cost) {
+            best = Some((
+                cost,
+                TargetSelection {
+                    error_px: Point::new(aim_pt.x - centre.x, aim_pt.y - centre.y),
+                    head: body.head,
+                },
+            ));
+        }
+    }
+
+    best.map(|(_, sel)| sel)
 }
 
 /// Dynamic hysteresis confidence gate (`base_conf` idle -> `relaxed_conf` while tracking).
@@ -185,7 +244,7 @@ enum InputStorage {
 }
 
 /// Reusable ONNX Runtime detector supporting native Float16 and Float32 model I/O, LUT
-/// normalization, fused bilinear/graded preprocessing, and 6-class body grouping.
+/// normalization, fused bilinear/graded preprocessing, and 5-class body grouping.
 pub struct Detector {
     session: Session,
     backend: &'static str,
@@ -469,8 +528,9 @@ fn probe_builtin_cpu(
 ) -> Result<(u64, Detector), String> {
     let full_threads = cpu_infer_threads(cfg);
     let backend = if model_path
-        .file_name()
-        .is_some_and(|name| name == "detector_640_cpu_int8.onnx")
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .is_some_and(|stem| stem.ends_with("_cpu_int8"))
     {
         "CPU INT8"
     } else {
@@ -556,7 +616,7 @@ fn build_ov_gpu_session(
         .map_err(|e| format!("{e}"))?;
     if tuned {
         let ov_lat_cfg =
-            r#"{"GPU":{"PERFORMANCE_HINT":"LATENCY","GPU_ENABLE_LOOP_UNROLLING":"YES"}}"#;
+            r#"{"GPU":{"PERFORMANCE_HINT":"LATENCY","GPU_ENABLE_LOOP_UNROLLING":"YES","GPU_QUEUE_THROTTLE":"LOW"}}"#;
         sb = sb
             .with_config_entry("ep.openvinoexecutionprovider.load_config", ov_lat_cfg)
             .map_err(|e| format!("{e}"))?;
@@ -597,9 +657,13 @@ fn open_best_linux_detector(
     let cpu_threads = cpu_infer_threads(cfg);
     let warmup = vec![0u8; 3 * side * side];
     let cpu_int8_model = model_path
-        .file_name()
-        .filter(|name| *name == "detector_640.onnx")
-        .map(|_| model_path.with_file_name("detector_640_cpu_int8.onnx"))
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|stem| !stem.ends_with("_cpu_int8") && !stem.ends_with("_fp16") && !stem.ends_with("_f16"))
+        .map(|stem| {
+            let ext = model_path.extension().and_then(|s| s.to_str()).unwrap_or("onnx");
+            model_path.with_file_name(format!("{stem}_cpu_int8.{ext}"))
+        })
         .filter(|path| path.is_file());
     let mut notes = Vec::new();
     if let Some(dri_note) = check_dri_access() {
@@ -847,10 +911,6 @@ impl Detector {
     pub fn current_threshold(&self) -> f32 {
         self.gate.current()
     }
-
-    pub fn reports_confirmed_decoy(&self) -> bool {
-        self.parts.iter().any(|p| p.kind == ALIBI && p.score >= ALIBI_CONTAINMENT_CONF)
-    }
 }
 
 #[inline(always)]
@@ -985,7 +1045,7 @@ impl Detector {
         Ok(())
     }
 
-    /// Executes inference on the already-prepared NCHW tensor and decodes 6-class boxes into
+    /// Executes inference on the already-prepared NCHW tensor and decodes 5-class boxes into
     /// `frame_side x frame_side` coordinates.
     pub fn run_prepared(&mut self) -> Result<FrameDetections, String> {
         let dst_side = self.model_side;
@@ -1018,9 +1078,9 @@ impl Detector {
             }
             let channels = shape[1] as usize;
             let anchors = shape[2] as usize;
-            if channels < 4 + TOTAL_CLASSES {
+            if channels != 4 + TOTAL_CLASSES {
                 return Err(format!(
-                    "expected >= {} output channels (4 + 6 classes), got {channels}",
+                    "expected {} output channels (4 + {TOTAL_CLASSES} classes), got {channels}",
                     4 + TOTAL_CLASSES
                 ));
             }
@@ -1034,9 +1094,9 @@ impl Detector {
             }
             let channels = shape[1] as usize;
             let anchors = shape[2] as usize;
-            if channels < 4 + TOTAL_CLASSES {
+            if channels != 4 + TOTAL_CLASSES {
                 return Err(format!(
-                    "expected >= {} output channels (4 + 6 classes), got {channels}",
+                    "expected {} output channels (4 + {TOTAL_CLASSES} classes), got {channels}",
                     4 + TOTAL_CLASSES
                 ));
             }
@@ -1051,41 +1111,18 @@ impl Detector {
 
 }
 
-/// Applies class-wise NMS, suppresses `alibi` decoys, groups body parts, and splits events.
+/// Applies class-wise NMS, groups body parts, and splits kill/dead events.
 pub fn postprocess(parts: &mut Vec<PartDet>) -> FrameDetections {
     let kept = suppress_overlaps(parts);
     parts.truncate(kept);
 
-    let alibis: Vec<PartDet> = parts.iter().copied().filter(|p| p.kind == ALIBI).collect();
     let mut kill_markers = Vec::new();
     let mut dead_bodies = Vec::new();
     let mut body_parts = Vec::with_capacity(parts.len());
 
     for &p in parts.iter() {
         match p.kind {
-            HEAD | TORSO | LEGS => {
-                let is_decoy = alibis.iter().any(|a| {
-                    if a.score < p.score * 0.85 {
-                        return false;
-                    }
-                    let decoy = a.box_;
-                    let part = p.box_;
-                    if decoy.iou(part) >= ALIBI_SUPPRESS_IOU {
-                        return true;
-                    }
-                    // The containment rule reaches small parts anywhere inside a decoy.
-                    // Require stronger evidence before applying it to a full-body box.
-                    if a.score < ALIBI_CONTAINMENT_CONF || !decoy.contains(part.center()) {
-                        return false;
-                    }
-                    let w = (part.x + part.w).min(decoy.x + decoy.w) - part.x.max(decoy.x);
-                    let h = (part.y + part.h).min(decoy.y + decoy.h) - part.y.max(decoy.y);
-                    w.max(0.0) * h.max(0.0) >= part.w * part.h * ALIBI_PART_COVERAGE
-                });
-                if !is_decoy {
-                    body_parts.push(p);
-                }
-            }
+            HEAD | TORSO | LEGS => body_parts.push(p),
             KILL => kill_markers.push(p.box_),
             DEAD => dead_bodies.push(p.box_),
             _ => {}
@@ -1320,15 +1357,15 @@ mod tests {
     #[test]
     #[ignore = "loads the same bundled detector with both CPU thread policies"]
     fn bounded_cpu_spin_preserves_full_resolution_outputs() {
-        let model = crate::replay_asset_dir().join("model/detector_640.onnx");
+        let model = crate::replay_asset_dir().join("model/detector_256.onnx");
         let env = ort_env().unwrap();
         let mut standard = build_builtin_cpu_session(env, &model, 4, false).unwrap();
         let mut tuned = build_builtin_cpu_session(env, &model, 3, true).unwrap();
-        assert_eq!(inspect_model_io(&standard, 736), (640, false, false));
-        assert_eq!(inspect_model_io(&tuned, 736), (640, false, false));
-        let input: Vec<f32> = (0..3 * 640 * 640).map(|i| (i % 251) as f32 / 250.0).collect();
+        assert_eq!(inspect_model_io(&standard, 256), (256, false, false));
+        assert_eq!(inspect_model_io(&tuned, 256), (256, false, false));
+        let input: Vec<f32> = (0..3 * 256 * 256).map(|i| (i % 251) as f32 / 250.0).collect();
         let run = |session: &mut Session| {
-            let tensor = TensorRef::from_array_view(([1usize, 3, 640, 640], input.as_slice())).unwrap();
+            let tensor = TensorRef::from_array_view(([1usize, 3, 256, 256], input.as_slice())).unwrap();
             let outputs = session.run(ort::inputs![tensor]).unwrap();
             let (shape, values) = outputs[0].try_extract_tensor::<f32>().unwrap();
             (shape.to_vec(), values.to_vec())
@@ -1352,22 +1389,21 @@ mod tests {
     }
 
     #[test]
-    fn groups_body_parts_filters_alibi_and_separates_kill_dead() {
+    fn groups_body_parts_and_separates_kill_dead() {
+        assert_eq!(TOTAL_CLASSES, 5);
+        assert_eq!(KILL, 3);
+        assert_eq!(DEAD, 4);
+
         let mut parts = vec![
             // Real enemy: head + torso + legs
-            part(HEAD, 350.0, 200.0, 20.0, 20.0, 0.85),
-            part(TORSO, 342.0, 222.0, 36.0, 50.0, 0.90),
-            part(LEGS, 344.0, 272.0, 32.0, 55.0, 0.80),
-            // Whole Alibi decoy with small, overlapping body-part predictions.
-            part(ALIBI, 100.0, 195.0, 42.0, 135.0, 0.84),
-            part(HEAD, 115.0, 202.0, 12.0, 15.0, 0.92),
-            part(TORSO, 103.0, 218.0, 34.0, 51.0, 0.95),
-            part(LEGS, 111.0, 270.0, 16.0, 50.0, 0.89),
-            // Adjacent head overlaps the edge of the decoy, but belongs to a real player.
-            part(HEAD, 136.0, 202.0, 18.0, 15.0, 0.77),
+            part(HEAD, 120.0, 60.0, 20.0, 20.0, 0.85),
+            part(TORSO, 112.0, 82.0, 36.0, 50.0, 0.90),
+            part(LEGS, 114.0, 132.0, 32.0, 55.0, 0.80),
+            // Separate lone head
+            part(HEAD, 40.0, 72.0, 18.0, 15.0, 0.77),
             // Kill marker and dead body
-            part(KILL, 355.0, 355.0, 26.0, 26.0, 0.72),
-            part(DEAD, 500.0, 320.0, 70.0, 40.0, 0.77),
+            part(KILL, 115.0, 115.0, 26.0, 26.0, 0.72),
+            part(DEAD, 180.0, 120.0, 50.0, 40.0, 0.77),
         ];
 
         let res = postprocess(&mut parts);
@@ -1375,37 +1411,44 @@ mod tests {
         let enemy = res.bodies.iter().find(|body| body.torso.is_some()).unwrap();
         assert!(enemy.head.is_some());
         assert_eq!(enemy.legs_count, 1);
-        assert!(res.bodies.iter().any(|body| body.bounds.x == 136.0));
+        assert!(res.bodies.iter().any(|body| body.bounds.x == 40.0));
         assert_eq!(res.kill_markers.len(), 1);
         assert_eq!(res.dead_bodies.len(), 1);
     }
 
     #[test]
-    fn weak_alibi_predictions_keep_player_parts_and_a_trackable_body() {
-        let mut parts = vec![
-            // This covers the whole operator but is weaker than the confident part detections.
-            part(ALIBI, 340.0, 205.0, 60.0, 145.0, 0.60),
-            part(HEAD, 358.0, 210.0, 20.0, 20.0, 0.89),
-            part(TORSO, 348.0, 232.0, 40.0, 50.0, 0.94),
-            // Both scores pass the detector's gate, but this large Alibi prediction
-            // is too uncertain to suppress the visible leg by containment alone.
-            part(ALIBI, 337.0, 200.0, 66.0, 150.0, 0.41),
-            part(LEGS, 350.0, 284.0, 38.0, 55.0, 0.76),
-            part(ALIBI, 407.0, 202.0, 52.0, 150.0, 0.40),
-            part(HEAD, 425.0, 207.0, 15.0, 18.0, 0.43),
-        ];
-        let dets = postprocess(&mut parts);
-        assert_eq!(dets.bodies.len(), 2);
-        let player = dets.bodies.iter().find(|body| body.torso.is_some()).unwrap();
-        assert!(player.head.is_some());
-        assert_eq!(player.legs_count, 1);
+    fn select_target_enforces_128x128_fov_and_ignores_same_frame_dead_bodies() {
+        let cfg = TargetingConfig::default();
+        let det_cfg = DetectionConfig::default();
+        let outside = BodyCandidate {
+            bounds: Rect { x: 185.0, y: 108.0, w: 30.0, h: 40.0 },
+            head: Some(Rect { x: 190.0, y: 118.0, w: 20.0, h: 20.0 }), // center (200, 128) -> dist 72px > 64px
+            torso: None,
+            legs_count: 0,
+            legs: [Rect::default(); 2],
+            score: 0.9,
+        };
+        let dets_out = FrameDetections { bodies: vec![outside], ..Default::default() };
+        assert!(select_target(256, &cfg, &det_cfg, &dets_out).is_none());
 
-        let mut memory = crate::memory::TemporalMemory::new(
-            736,
-            crate::config::MemoryConfig::default(),
-            DetectionConfig::default(),
-        );
-        assert!(memory.update(&[], 736, 1, 2560, 1440, (0, 0), false, &dets).is_some());
+        let inside = BodyCandidate {
+            bounds: Rect { x: 163.0, y: 108.0, w: 30.0, h: 40.0 },
+            head: Some(Rect { x: 173.0, y: 118.0, w: 20.0, h: 20.0 }), // center (183, 128) -> dist 55px <= 64px
+            torso: None,
+            legs_count: 0,
+            legs: [Rect::default(); 2],
+            score: 0.9,
+        };
+        let dets_in = FrameDetections { bodies: vec![inside], ..Default::default() };
+        let sel = select_target(256, &cfg, &det_cfg, &dets_in).unwrap();
+        assert!((sel.error_px.x - 55.0).abs() < 1e-3);
+
+        let dets_dead = FrameDetections {
+            bodies: vec![inside],
+            dead_bodies: vec![inside.bounds],
+            kill_markers: vec![],
+        };
+        assert!(select_target(256, &cfg, &det_cfg, &dets_dead).is_none());
     }
 
     #[test]
@@ -1443,42 +1486,40 @@ mod tests {
 
     #[test]
     fn bilinear_lut_and_fp16_candidate_resolution_are_exact() {
-        let lut = build_axis_lut(736, 640);
-        assert_eq!(lut.len(), 640);
+        let lut = build_axis_lut(256, 256);
+        assert_eq!(lut.len(), 256);
         for s in &lut {
-            assert!(s.i0 < 736 && s.i1 < 736);
+            assert!(s.i0 < 256 && s.i1 < 256);
             assert_eq!(s.w0_q8 + s.w1_q8, 256);
         }
-        let dir = crate::replay_asset_dir().join("model");
-        let fp32 = dir.join("detector_640.onnx");
-        assert_eq!(
-            f16_io_model_candidate(&fp32),
-            Some(dir.join("detector_640_fp16_f16.onnx"))
-        );
-        assert_eq!(
-            fp16_model_candidate(&fp32),
-            Some(dir.join("detector_640_fp16.onnx"))
-        );
-        assert_eq!(
-            fp16_model_candidate(&dir.join("detector_640_fp16.onnx")),
-            None
-        );
+        let dir = std::env::temp_dir().join(format!("bluefountain_fp16_test_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let fp32 = dir.join("detector_256.onnx");
+        let fp16 = dir.join("detector_256_fp16.onnx");
+        let fp16_f16 = dir.join("detector_256_fp16_f16.onnx");
+        std::fs::write(&fp32, b"").unwrap();
+        std::fs::write(&fp16, b"").unwrap();
+        std::fs::write(&fp16_f16, b"").unwrap();
+        assert_eq!(f16_io_model_candidate(&fp32), Some(fp16_f16.clone()));
+        assert_eq!(fp16_model_candidate(&fp32), Some(fp16.clone()));
+        assert_eq!(fp16_model_candidate(&fp16), None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
-    #[ignore = "loads bundled detector_640.onnx (+ detector_640_fp16_f16.onnx / detector_640_fp16.onnx)"]
+    #[ignore = "loads bundled detector_256.onnx (+ detector_256_fp16_f16.onnx / detector_256_fp16.onnx)"]
     fn detector_onnx_runs_inference_on_blank_frame() {
         let model = crate::replay_asset_dir()
             .join("model")
-            .join("detector_640.onnx");
-        let mut det = Detector::open(&model, 736, &DetectionConfig::default(), &ConditioningConfig::default())
-            .expect("open ONNX 640 detector");
-        assert_eq!(det.model_side, 640);
-        assert_eq!(det.frame_side, 736);
-        let blank = vec![0u8; 736 * 736 * 3];
-        let mut ws = GradeWorkspace::new(736);
+            .join("detector_256.onnx");
+        let mut det = Detector::open(&model, 256, &DetectionConfig::default(), &ConditioningConfig::default())
+            .expect("open ONNX 256 detector");
+        assert_eq!(det.model_side, 256);
+        assert_eq!(det.frame_side, 256);
+        let blank = vec![0u8; 256 * 256 * 3];
+        let mut ws = GradeWorkspace::new(256);
         let cond = ConditioningConfig::default();
-        det.prepare_conditioned(&blank, 736, &cond, &mut ws)
+        det.prepare_conditioned(&blank, 256, &cond, &mut ws)
             .expect("warmup prep");
         let _ = det.run_prepared().expect("warmup inference");
 
@@ -1487,7 +1528,7 @@ mod tests {
         let mut last_empty = true;
         for _ in 0..10 {
             let t0 = std::time::Instant::now();
-            det.prepare_conditioned(&blank, 736, &cond, &mut ws)
+            det.prepare_conditioned(&blank, 256, &cond, &mut ws)
                 .expect("prepare");
             prep_total += t0.elapsed().as_secs_f64() * 1000.0;
             let t1 = std::time::Instant::now();
@@ -1496,7 +1537,7 @@ mod tests {
             last_empty = out.bodies.is_empty();
         }
         eprintln!(
-            "ONNX 736->640 [{} | {}] prep avg: {:.2} ms, infer avg: {:.2} ms",
+            "ONNX 256->256 [{} | {}] prep avg: {:.2} ms, infer avg: {:.2} ms",
             det.backend_name(),
             det.probe_note(),
             prep_total / 10.0,
@@ -1510,20 +1551,20 @@ mod tests {
     fn mixed_precision_detector_runs_full_size_inference() {
         let model = crate::replay_asset_dir()
             .join("model")
-            .join("detector_640_cpu_int8.onnx");
+            .join("detector_256_cpu_int8.onnx");
         let cfg = DetectionConfig::default();
         let conditioning = ConditioningConfig::default();
         let session = build_base_session(ort_env().unwrap(), 1)
             .unwrap()
             .commit_from_file(model)
             .unwrap();
-        assert_eq!(inspect_model_io(&session, 736), (640, false, false));
+        assert_eq!(inspect_model_io(&session, 256), (256, false, false));
 
-        let mut detector = make_detector(session, "CPU", String::new(), 736, &cfg);
-        let blank = vec![0; 736 * 736 * 3];
-        let mut workspace = GradeWorkspace::new(736);
+        let mut detector = make_detector(session, "CPU", String::new(), 256, &cfg);
+        let blank = vec![0; 256 * 256 * 3];
+        let mut workspace = GradeWorkspace::new(256);
         detector
-            .prepare_conditioned(&blank, 736, &conditioning, &mut workspace)
+            .prepare_conditioned(&blank, 256, &conditioning, &mut workspace)
             .unwrap();
         assert!(detector.run_prepared().unwrap().bodies.is_empty());
     }
@@ -1535,16 +1576,15 @@ mod tests {
         use crate::net::decode_jpeg_into;
         use crate::types::Point;
 
-        const SIDE: usize = 736;
+        const SIDE: usize = 256;
         let model_dir = crate::replay_asset_dir().join("model");
         let cfg = DetectionConfig::default();
         let conditioning = ConditioningConfig::default();
         let env = ort_env().unwrap();
         let (_, openvino) = ort_runtime_info();
         let fixtures = [
-            (include_bytes!("../tests/fixtures/alibi.jpg").as_slice(), None),
-            (include_bytes!("../tests/fixtures/player.jpg").as_slice(), Some(Point::new(448.0, 325.0))),
-            (include_bytes!("../tests/fixtures/small-head.jpg").as_slice(), Some(Point::new(435.0, 337.0))),
+            (include_bytes!("../tests/fixtures/player.jpg").as_slice(), Point::new(208.0, 85.0)),
+            (include_bytes!("../tests/fixtures/small-head.jpg").as_slice(), Point::new(195.0, 97.0)),
         ].map(|(jpeg, expected)| {
             let mut rgb = vec![0; SIDE * SIDE * 3];
             assert!(decode_jpeg_into(jpeg, SIDE as u16, &mut rgb));
@@ -1553,8 +1593,8 @@ mod tests {
         let mut workspace = GradeWorkspace::new(SIDE);
         for threads in 1..=cpu_infer_threads(&cfg) {
             for (name, file) in [
-                ("FP32", "detector_640.onnx"),
-                ("INT8", "detector_640_cpu_int8.onnx"),
+                ("FP32", "detector_256.onnx"),
+                ("INT8", "detector_256_cpu_int8.onnx"),
             ] {
                 let model = model_dir.join(file);
                 for provider in ["ORT CPU", "OpenVINO CPU"].into_iter().take(1 + usize::from(*openvino)) {
@@ -1563,8 +1603,8 @@ mod tests {
                         _ => build_ov_cpu_session(env, &model, threads),
                     }.unwrap_or_else(|e| panic!("{provider} {name} ({threads} threads): {e}"));
                     let mut detector = make_detector(session, provider, String::new(), SIDE, &cfg);
-                    assert_eq!(detector.model_side(), 640);
-                    let mut samples = Vec::with_capacity(24);
+                    assert_eq!(detector.model_side(), 256);
+                    let mut samples = Vec::with_capacity(16);
                     let mut max_head_error = 0.0f32;
                     for pass in 0..9 {
                         for (rgb, expected) in &fixtures {
@@ -1574,17 +1614,12 @@ mod tests {
                             if pass > 0 {
                                 samples.push(start.elapsed());
                             }
-                            if let Some(expected) = expected {
-                                let error = detections.bodies.iter()
-                                    .filter_map(|b| b.head)
-                                    .map(|b| b.center().dist(*expected))
-                                    .min_by(f32::total_cmp)
-                                    .unwrap_or(f32::INFINITY);
-                                max_head_error = max_head_error.max(error);
-                            } else {
-                                assert!(detector.reports_confirmed_decoy() && detections.bodies.is_empty(),
-                                    "{provider} {name} ({threads} threads) failed decoy rejection");
-                            }
+                            let error = detections.bodies.iter()
+                                .filter_map(|b| b.head)
+                                .map(|b| b.center().dist(*expected))
+                                .min_by(f32::total_cmp)
+                                .unwrap_or(f32::INFINITY);
+                            max_head_error = max_head_error.max(error);
                         }
                     }
                     samples.sort_unstable();
@@ -1598,24 +1633,20 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "loads the bundled low-latency detector profiles"]
+    #[ignore = "loads the bundled 256px detector"]
     fn latency_profiles_run_full_crop_inference() {
         let model_dir = crate::replay_asset_dir().join("model");
-        let blank = vec![0; 736 * 736 * 3];
+        let blank = vec![0; 256 * 256 * 3];
         let cfg = DetectionConfig::default();
         let conditioning = ConditioningConfig::default();
-        let mut workspace = GradeWorkspace::new(736);
-        for size in [512, 448] {
-            let path = model_dir.join(format!("detector_{size}.onnx"));
-            assert!(fp16_model_candidate(&path).is_some());
-            assert!(f16_io_model_candidate(&path).is_some());
-            let mut detector = Detector::open(&path, 736, &cfg, &conditioning).unwrap();
-            assert_eq!(detector.model_side(), size);
-            detector
-                .prepare_conditioned(&blank, 736, &conditioning, &mut workspace)
-                .unwrap();
-            assert!(detector.run_prepared().unwrap().bodies.is_empty());
-            eprintln!("{}", detector.probe_note());
-        }
+        let mut workspace = GradeWorkspace::new(256);
+        let path = model_dir.join("detector_256.onnx");
+        let mut detector = Detector::open(&path, 256, &cfg, &conditioning).unwrap();
+        assert_eq!(detector.model_side(), 256);
+        detector
+            .prepare_conditioned(&blank, 256, &conditioning, &mut workspace)
+            .unwrap();
+        assert!(detector.run_prepared().unwrap().bodies.is_empty());
+        eprintln!("{}", detector.probe_note());
     }
 }

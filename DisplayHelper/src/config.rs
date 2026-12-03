@@ -27,7 +27,7 @@ impl Default for Config {
         Self {
             peer_addr: "auto".to_owned(),
             port: 29736,
-            side: 736,
+            side: 256,
             target_fps: 30,
             quality: 90,
             display: 0,
@@ -164,7 +164,7 @@ mod tests {
             # comment
             peer_addr = "10.0.0.2:30000"
             port = 29736
-            side = 736
+            side = 256
             target_fps = 45
             quality = 88
             display = 1
@@ -172,6 +172,7 @@ mod tests {
             "#,
         );
         assert_eq!(cfg.peer_addr, "10.0.0.2:30000");
+        assert_eq!(cfg.side, 256);
         assert_eq!(cfg.target_fps, 45);
         assert_eq!(cfg.quality, 88);
         assert_eq!(cfg.display, 1);

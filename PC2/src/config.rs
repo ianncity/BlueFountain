@@ -10,7 +10,7 @@ pub struct Config {
     pub network: NetworkConfig,
     pub conditioning: ConditioningConfig,
     pub detection: DetectionConfig,
-    pub memory: MemoryConfig,
+    pub targeting: TargetingConfig,
     pub curve: CurveConfig,
     pub makcu: MakcuConfig,
     pub diagnostics: DiagnosticsConfig,
@@ -46,15 +46,10 @@ pub struct DetectionConfig {
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(default)]
-pub struct MemoryConfig {
-    pub history_len: usize,
-    pub miss_expire_frames: u32,
-    pub kill_lock_frames: u32,
-    pub dead_lock_frames: u32,
-    pub step_up_ms: u64,
+pub struct TargetingConfig {
     pub max_acquire_px: f32,
-    pub init_counts_per_px: f32,
-    pub fixed_counts_per_px: Option<[f32; 2]>,
+    pub counts_per_px: [f32; 2],
+    pub kill_disable_ms: u32,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -90,7 +85,7 @@ impl Default for NetworkConfig {
     fn default() -> Self {
         Self {
             listen_addr: "0.0.0.0:29736".to_owned(),
-            side: 736,
+            side: 256,
         }
     }
 }
@@ -108,7 +103,7 @@ impl Default for ConditioningConfig {
 impl Default for DetectionConfig {
     fn default() -> Self {
         Self {
-            model_path: "model/detector_640.onnx".to_owned(),
+            model_path: "model/detector_256.onnx".to_owned(),
             base_conf: 0.32,
             relaxed_conf: 0.28,
             relax_frames: 8,
@@ -120,17 +115,12 @@ impl Default for DetectionConfig {
     }
 }
 
-impl Default for MemoryConfig {
+impl Default for TargetingConfig {
     fn default() -> Self {
         Self {
-            history_len: 10,
-            miss_expire_frames: 6,
-            kill_lock_frames: 12,
-            dead_lock_frames: 5,
-            step_up_ms: 175,
-            max_acquire_px: 320.0,
-            init_counts_per_px: 1.15,
-            fixed_counts_per_px: None,
+            max_acquire_px: 64.0,
+            counts_per_px: [1.15, 1.15],
+            kill_disable_ms: 1000,
         }
     }
 }
@@ -174,7 +164,7 @@ impl Default for Config {
             network: NetworkConfig::default(),
             conditioning: ConditioningConfig::default(),
             detection: DetectionConfig::default(),
-            memory: MemoryConfig::default(),
+            targeting: TargetingConfig::default(),
             curve: CurveConfig::default(),
             makcu: MakcuConfig::default(),
             diagnostics: DiagnosticsConfig::default(),
@@ -246,14 +236,15 @@ impl Config {
             .relaxed_conf
             .clamp(0.05, self.detection.base_conf);
         self.detection.infer_threads = self.detection.infer_threads.clamp(1, 16);
-        self.memory.history_len = self.memory.history_len.clamp(2, 32);
-        self.memory.init_counts_per_px = self.memory.init_counts_per_px.clamp(0.1, 10.0);
-        if let Some(scale) = self.memory.fixed_counts_per_px {
-            assert!(
-                scale.into_iter().all(|axis| axis.is_finite() && axis > 0.0),
-                "fixed_counts_per_px needs positive finite X and Y values"
-            );
-        }
+        self.targeting.max_acquire_px = self.targeting.max_acquire_px.clamp(8.0, 1024.0);
+        self.targeting.kill_disable_ms = self.targeting.kill_disable_ms.min(10_000);
+        assert!(
+            self.targeting
+                .counts_per_px
+                .into_iter()
+                .all(|axis| axis.is_finite() && axis > 0.0),
+            "counts_per_px needs positive finite X and Y values"
+        );
         self.curve.deadband_enter_px = self.curve.deadband_enter_px.clamp(0.0, 16.0);
         self.curve.deadband_exit_px =
             self.curve.deadband_exit_px.clamp(self.curve.deadband_enter_px, 24.0);
@@ -292,6 +283,8 @@ mod tests {
 
         let mut clamped: Config = toml::from_str(
             r#"
+            [targeting]
+            kill_disable_ms = 25000
             [makcu]
             mouse_scale = -10
             force_poll_hz = 4000
@@ -299,6 +292,8 @@ mod tests {
         )
         .expect("parse out-of-range makcu config");
         clamped.clamp();
+        assert_eq!(cfg.targeting.kill_disable_ms, 1000);
+        assert_eq!(clamped.targeting.kill_disable_ms, 10_000);
         assert_eq!(clamped.makcu.mouse_scale, 1);
         assert_eq!(clamped.makcu.force_poll_hz, 1000);
     }

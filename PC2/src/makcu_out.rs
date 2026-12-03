@@ -176,10 +176,6 @@ impl MakcuBridge {
         *self.firing_since.lock().unwrap()
     }
 
-    pub fn firing_at_capture(&self, sampled_at: Instant) -> bool {
-        self.firing_started_at().is_some_and(|pressed_at| sampled_at >= pressed_at)
-    }
-
     /// Queues relative motion for the next mouse report, even while the physical mouse is still.
     pub fn move_xy(&self, epoch: u64, dx: i32, dy: i32) -> (i32, i32) {
         if dx == 0 && dy == 0 {

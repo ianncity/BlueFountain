@@ -65,9 +65,4 @@ impl Rect {
             h: (y2 - y1).max(0.0),
         }
     }
-
-    #[inline]
-    pub fn contains(self, p: Point) -> bool {
-        p.x >= self.x && p.x <= self.x + self.w && p.y >= self.y && p.y <= self.y + self.h
-    }
 }

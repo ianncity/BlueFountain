@@ -6,7 +6,7 @@ peer_addr = "auto"
 port = 29736
 
 # Frame side length in pixels (must match the display host input size):
-side = 736
+side = 256
 
 # Maximum refresh rate in Hz:
 target_fps = 30

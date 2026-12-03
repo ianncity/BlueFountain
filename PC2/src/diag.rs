@@ -676,7 +676,7 @@ pub fn render_panel(info: &StaticInfo, host: &HostSample, m: &WindowMetrics) -> 
         format!("waiting->{}", info.side)
     };
     let tgt_str = if m.track_id > 0 {
-        format!("#{} ({:+.1},{:+.1})px", m.track_id, m.err_x_px, m.err_y_px)
+        format!("({:+.1},{:+.1})px", m.err_x_px, m.err_y_px)
     } else {
         "none".to_owned()
     };
@@ -743,9 +743,9 @@ pub fn render_panel(info: &StaticInfo, host: &HostSample, m: &WindowMetrics) -> 
 
 pub fn render_oneline(info: &StaticInfo, host: &HostSample, m: &WindowMetrics) -> String {
     let tgt_str = if m.track_id > 0 {
-        format!("#{}", m.track_id)
+        "active"
     } else {
-        "-".to_owned()
+        "-"
     };
     format!(
         "Stats | CPU {:.1}% (PC2 {:.1}%) | RAM {:.2}/{:.2} GiB (RSS {:.1} MiB) | RX {:.1} fps {:.2} Mbps | Model {:.1} fps ({:.1}ms {}) | frame age {:.1}ms (pk {:.1}) | bodies {} tgt {} | cpp ({:.2},{:.2}) | gate {} | makcu {}",
@@ -878,7 +878,7 @@ mod tests {
                 decode_us: 1500,
                 full_width: 2560,
                 full_height: 1440,
-                side: 736,
+                side: 256,
                 ..ReceivedMeta::default()
             };
             t.record_rx(&meta, NetCounters::default(), false);
@@ -907,8 +907,8 @@ mod tests {
             ep_backend: "DirectML",
             probe_note: "DirectML (test)".to_owned(),
             listen_addr: "0.0.0.0:29736".to_owned(),
-            model_name: "model/detector.onnx".to_owned(),
-            side: 736,
+            model_name: "model/detector_256.onnx".to_owned(),
+            side: 256,
             commitment_ms: 16,
             makcu_port: "COM4".to_owned(),
             gate_button: "right".to_owned(),

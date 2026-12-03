@@ -629,11 +629,11 @@ mod tests {
         use crate::types::{Point, Rect};
         use crate::{ControlFrames, ControlUpdate, SharedSnapshot, SharedVision, TrackingSeed};
 
-        const SIDE: usize = 736;
+        const SIDE: usize = 256;
         let mut rgb = vec![0; SIDE * SIDE * 3];
         let jpeg = include_bytes!("../tests/fixtures/player.jpg");
         assert!(decode_jpeg_into(jpeg, SIDE as u16, &mut rgb));
-        let head = Rect { x: 428.0, y: 309.0, w: 40.0, h: 32.0 };
+        let head = Rect { x: 188.0, y: 69.0, w: 40.0, h: 32.0 };
         let template = PatchTemplate::new(&rgb, SIDE, head).unwrap();
         let start = Instant::now();
         let mut vision = SharedVision::default();
@@ -654,8 +654,8 @@ mod tests {
         let mut frames = ControlFrames::default();
         for (frame_ms, dx, dy) in [(132, -13, 8), (165, -5, 3)] {
             let mut shifted = vec![0; rgb.len()];
-            for y in 280..370 {
-                for x in 390..500 {
+            for y in 40..130 {
+                for x in 150..240 {
                     let from = (y * SIDE + x) * 3;
                     let to = (((y as i32 + dy) as usize) * SIDE + (x as i32 + dx) as usize) * 3;
                     shifted[to..to + 3].copy_from_slice(&rgb[from..from + 3]);
@@ -680,9 +680,9 @@ mod tests {
         assert!(seed.follow(&vec![128; rgb.len()], SIDE, fresh, sent, vision.last_match, None).is_none());
 
         let mut ambiguous = vec![128; rgb.len()];
-        for y in 308..=342 {
-            let src = (y * SIDE + 431) * 3;
-            for x in [409, 453] {
+        for y in 68..=102 {
+            let src = (y * SIDE + 191) * 3;
+            for x in [169, 213] {
                 let dst = (y * SIDE + x) * 3;
                 ambiguous[dst..dst + 105].copy_from_slice(&rgb[src..src + 105]);
             }
@@ -710,16 +710,16 @@ mod tests {
         use crate::interframe::PatchTemplate;
         use crate::types::{Point, Rect};
 
-        const SIDE: usize = 736;
+        const SIDE: usize = 256;
         let mut rgb = vec![0; SIDE * SIDE * 3];
         assert!(decode_jpeg_into(include_bytes!("../tests/fixtures/player.jpg"), SIDE as u16, &mut rgb));
         let template = PatchTemplate::new(&rgb, SIDE, Rect {
-            x: 428.0, y: 309.0, w: 40.0, h: 32.0,
+            x: 188.0, y: 69.0, w: 40.0, h: 32.0,
         }).unwrap();
         let mut shifted = vec![0; rgb.len()];
         // Translate the recorded patch 3.5px right and 2.5px up.
-        for y in 290..355 {
-            for x in 410..485 {
+        for y in 50..115 {
+            for x in 170..245 {
                 let at = ((y + 2) * SIDE + x - 4) * 3;
                 let below = at + SIDE * 3;
                 let out = (y * SIDE + x) * 3;
@@ -730,7 +730,7 @@ mod tests {
                 }
             }
         }
-        let expected = Point::new(451.5, 322.5);
+        let expected = Point::new(211.5, 82.5);
         let found = template.match_near(&shifted, SIDE, expected, 6).unwrap();
         let error = found.dist(expected);
         eprintln!("Fractional match error {error:.3}px");
@@ -745,11 +745,11 @@ mod tests {
         use crate::types::{Point, Rect};
         use crate::{SharedSnapshot, TrackingSeed};
 
-        const SIDE: usize = 736;
+        const SIDE: usize = 256;
         let mut rgb = vec![0; SIDE * SIDE * 3];
         let fixture = include_bytes!("../tests/fixtures/player.jpg");
         assert!(decode_jpeg_into(fixture, SIDE as u16, &mut rgb));
-        let head = Rect { x: 428.0, y: 309.0, w: 40.0, h: 32.0 };
+        let head = Rect { x: 188.0, y: 69.0, w: 40.0, h: 32.0 };
         let template = PatchTemplate::new(&rgb, SIDE, head).unwrap();
         let camera = CameraReference::new(&rgb, SIDE, template.center);
         let start = Instant::now();
@@ -796,7 +796,7 @@ mod tests {
         use crate::types::{Point, Rect};
         use crate::{ControlFrames, ControlUpdate, SharedSnapshot, SharedVision};
 
-        const SIDE: usize = 736;
+        const SIDE: usize = 256;
         const DETECTOR_PERIOD: usize = 83;
         const DETECTOR_DELAY: usize = 120;
         const INPUT_PERIOD: usize = 33;
@@ -812,7 +812,7 @@ mod tests {
         let world = |ms: usize| {
             let phase = ms % 1200;
             let travel = phase.min(1200 - phase) as f32;
-            Point::new(120.0 - 0.125 * travel, -30.0 + 0.060 * travel)
+            Point::new(95.0 - 0.125 * travel, -30.0 + 0.060 * travel)
         };
         let relative = |ms, (x, y)| {
             let point = world(ms);
@@ -823,7 +823,7 @@ mod tests {
             let cx = (SIDE as f32 / 2.0 + error.x).round() as usize;
             let cy = (SIDE as f32 / 2.0 + error.y).round() as usize;
             for row in 0..48 {
-                let src = ((325 - 24 + row) * SIDE + 448 - 24) * 3;
+                let src = ((85 - 24 + row) * SIDE + 208 - 24) * 3;
                 let dst = ((cy - 24 + row) * SIDE + cx - 24) * 3;
                 rgb[dst..dst + 144].copy_from_slice(&capture[src..src + 144]);
             }
@@ -915,50 +915,46 @@ mod tests {
 
     fn replay_detector_side() -> usize {
         let Ok(value) = std::env::var("PC2_REPLAY_MODEL_SIDE") else {
-            return 640;
+            return 256;
         };
-        let side = value.parse().expect("PC2_REPLAY_MODEL_SIDE must be 448, 512, or 640");
-        assert!(matches!(side, 448 | 512 | 640), "unsupported replay model side {side}");
+        let side = value.parse().expect("PC2_REPLAY_MODEL_SIDE must be 256");
+        assert_eq!(side, 256, "unsupported replay model side {side}");
         side
     }
 
     #[test]
     #[ignore = "loads bundled ONNX and ABCurves models and replays recorded JPEG frames"]
     fn recorded_frames_reach_abcurves_only_for_living_targets() {
-        use crate::classify::Detector;
+        use crate::classify::{Detector, select_target};
         use crate::config::Config;
         use crate::curve::{CurveSession, ObservationTarget};
         use crate::grade::GradeWorkspace;
         use crate::makcu_out::SentCounts;
-        use crate::memory::TemporalMemory;
         use crate::types::Point;
         use crate::{ControlFrames, ControlUpdate, SharedSnapshot};
 
-        const SIDE: usize = 736;
+        const SIDE: usize = 256;
         let mut cfg = Config::default();
-        cfg.memory.fixed_counts_per_px = Some([2.0, 2.0]);
+        cfg.targeting.counts_per_px = [2.0, 2.0];
+        cfg.targeting.max_acquire_px = 128.0;
         let root = crate::replay_asset_dir();
         crate::ensure_abcurves_dll_env(&cfg, Some(&root.join("pc2.toml")));
         let model = CurveSession::load_model(cfg.curve.commitment_ms, None).unwrap();
-        // Centers are the annotated head centers in the original 736px crops.
+        // Centers are the annotated head centers in the 256px center crops.
         let recordings = [
-            (include_bytes!("../tests/fixtures/alibi.jpg").as_slice(), None),
-            (include_bytes!("../tests/fixtures/player.jpg").as_slice(), Some(Point::new(448.0, 325.0))),
-            (include_bytes!("../tests/fixtures/small-head.jpg").as_slice(), Some(Point::new(435.0, 337.0))),
+            (include_bytes!("../tests/fixtures/player.jpg").as_slice(), Point::new(208.0, 85.0)),
+            (include_bytes!("../tests/fixtures/small-head.jpg").as_slice(), Point::new(195.0, 97.0)),
         ];
         let model_side = replay_detector_side();
         let fp32 = format!("detector_{model_side}.onnx");
-        let mut models = vec![fp32.as_str()];
-        if model_side == 640 {
-            models.push("detector_640_cpu_int8.onnx");
-        }
+        let models = vec![fp32.as_str()];
         for name in models {
             let mut detector = Detector::open(&root.join("model").join(name), SIDE, &cfg.detection, &cfg.conditioning).unwrap();
             assert_eq!(detector.model_side(), model_side);
             let mut rx = UdpFrameReceiver::bind("127.0.0.1:0", SIDE as u32).unwrap();
             let mut rgb = vec![0; SIDE * SIDE * 3];
             let mut workspace = GradeWorkspace::new(SIDE);
-            for (index, (jpeg, head)) in recordings.iter().enumerate() {
+            for (index, (jpeg, expected)) in recordings.iter().enumerate() {
                 let sequence = index as u64 + 1;
                 let num_chunks = jpeg.len().div_ceil(CHUNK_DATA_BYTES) as u16;
                 let mut received = None;
@@ -971,19 +967,20 @@ mod tests {
                 let meta = received.expect("recorded frame should reassemble and decode");
                 detector.prepare_conditioned(&rgb, SIDE, &cfg.conditioning, &mut workspace).unwrap();
                 let detections = detector.run_prepared().unwrap();
-                if let Some(expected) = head {
-                    let head_error = detections.bodies.iter().filter_map(|b| b.head)
-                        .map(|b| b.center().dist(*expected)).min_by(f32::total_cmp);
-                    assert!(head_error.is_some_and(|e| e < 9.0), "{name} frame {sequence}, head error {head_error:?}");
-                    eprintln!("{name} frame {sequence}: head error {:.2}px", head_error.unwrap());
-                } else {
-                    assert!(detector.reports_confirmed_decoy(), "{name} did not report the Alibi fixture");
-                }
+                let head_error = detections.bodies.iter().filter_map(|b| b.head)
+                    .map(|b| b.center().dist(*expected)).min_by(f32::total_cmp);
+                assert!(head_error.is_some_and(|e| e < 9.0), "{name} frame {sequence}, head error {head_error:?}");
+                eprintln!("{name} frame {sequence}: head error {:.2}px", head_error.unwrap());
 
-                let mut memory = TemporalMemory::new(SIDE as u32, cfg.memory.clone(), cfg.detection.clone());
-                let observed = memory.update(&rgb, SIDE, meta.sender_ts_us, meta.full_width,
-                    meta.full_height, (0, 0), false, &detections);
-                assert_eq!(observed.is_some(), head.is_some(), "{name} frame {sequence}");
+                let observed = select_target(SIDE as u32, &cfg.targeting, &cfg.detection, &detections)
+                    .map(|sel| ObservationTarget {
+                        error_px: sel.error_px,
+                        counts_per_px: Point::new(cfg.targeting.counts_per_px[0], cfg.targeting.counts_per_px[1]),
+                        full_width: meta.full_width,
+                        velocity_px_s: Point::default(),
+                        firing_drift_px_s: 0.0,
+                    });
+                assert!(observed.is_some(), "{name} frame {sequence}");
                 let mut planner = CurveSession::create_planner(&model, 7).unwrap();
                 let mut curve = CurveSession::new(&mut planner, cfg.curve.clone()).unwrap();
                 let sampled_at = meta.estimated_sample_time();
@@ -992,8 +989,8 @@ mod tests {
                     frame_seq: meta.seq,
                     sampled_at,
                     sent_at_sample: SentCounts::default(),
-                    target: observed.map(ObservationTarget::from),
-                    invalidate: observed.is_none() && detector.reports_confirmed_decoy(),
+                    target: observed,
+                    invalidate: false,
                 };
                 // Simulate a result delivered 50ms after capture, with no hardware output.
                 if let ControlUpdate::Observe(target, _, age) =
@@ -1007,11 +1004,7 @@ mod tests {
                     total.0 += dx;
                     total.1 += dy;
                 }
-                if head.is_some() {
-                    assert!(total.0 > 5, "{name} frame {sequence} should move right: {total:?}");
-                } else {
-                    assert_eq!(total, (0, 0), "{name} should ignore Alibi");
-                }
+                assert!(total.0 > 5, "{name} frame {sequence} should move right: {total:?}");
             }
         }
     }
@@ -1020,17 +1013,18 @@ mod tests {
     #[ignore = "replays recorded frames in real time to measure the host's PC2 latency"]
     fn realtime_30hz_replay_measures_vision_and_first_motion() {
         use crate::LatestFrameMailbox;
-        use crate::classify::Detector;
+        use crate::classify::{Detector, select_target};
         use crate::config::Config;
         use crate::curve::{CurveSession, ObservationTarget};
         use crate::grade::GradeWorkspace;
-        use crate::memory::TemporalMemory;
+        use crate::types::Point;
         use std::thread;
 
-        const SIDE: usize = 736;
+        const SIDE: usize = 256;
         const FRAMES: u64 = 60;
         const FRAME_PERIOD: Duration = Duration::from_micros(33_333);
-        let cfg = Config::default();
+        let mut cfg = Config::default();
+        cfg.targeting.max_acquire_px = 128.0;
         let root = crate::replay_asset_dir();
         crate::ensure_abcurves_dll_env(&cfg, Some(&root.join("pc2.toml")));
         let model_side = replay_detector_side();
@@ -1040,7 +1034,6 @@ mod tests {
         let model = CurveSession::load_model(cfg.curve.commitment_ms, None).unwrap();
         let mut planner = CurveSession::create_planner(&model, 7).unwrap();
         let mut curve = CurveSession::new(&mut planner, cfg.curve.clone()).unwrap();
-        let mut memory = TemporalMemory::new(SIDE as u32, cfg.memory.clone(), cfg.detection.clone());
         let mut grade = GradeWorkspace::new(SIDE);
         let mailbox = LatestFrameMailbox::new(SIDE * SIDE * 3);
         let fixtures = [
@@ -1081,13 +1074,20 @@ mod tests {
                 let inference_start = Instant::now();
                 let detections = detector.run_prepared().unwrap();
                 inference_timings.push(inference_start.elapsed());
-                let aim = memory.update(&frame, SIDE, meta.sender_ts_us, meta.full_width,
-                    meta.full_height, (0, 0), false, &detections).expect("recorded player should remain trackable");
+                let sel = select_target(SIDE as u32, &cfg.targeting, &cfg.detection, &detections)
+                    .expect("recorded player should remain trackable");
                 timings.push(sampled_at.elapsed());
                 if initial_motion.is_none() {
                     let submitted_at = Instant::now();
                     let frame_age = submitted_at.saturating_duration_since(sampled_at);
-                    curve.observe_frame(ObservationTarget::from(aim), (0, 0), frame_age.as_micros() as i64).unwrap();
+                    let target = ObservationTarget {
+                        error_px: sel.error_px,
+                        counts_per_px: Point::new(cfg.targeting.counts_per_px[0], cfg.targeting.counts_per_px[1]),
+                        full_width: meta.full_width,
+                        velocity_px_s: Point::default(),
+                        firing_drift_px_s: 0.0,
+                    };
+                    curve.observe_frame(target, (0, 0), frame_age.as_micros() as i64).unwrap();
                     let tick = (0..250).find(|_| curve.step_1ms().unwrap() != (0, 0))
                         .expect("a target should produce a nonzero ABCurves report");
                     initial_motion = Some(frame_age + submitted_at.elapsed().max(Duration::from_millis(tick)));
@@ -1239,8 +1239,8 @@ mod tests {
             }
         }
         // Crisp crimson edge feature to test 4:4:4 chroma preservation across JPEG + grade pipeline.
-        let bx = (340 + shift_x).clamp(20, side as i32 - 80) as usize;
-        for y in 310..370 {
+        let bx = (120 + shift_x).clamp(20, side as i32 - 60) as usize;
+        for y in 90..150 {
             for x in bx..bx + 40 {
                 let i = (y * side + x) * 3;
                 buf[i] = 225;
@@ -1255,7 +1255,7 @@ mod tests {
     fn jpeg_444_fec_recovers_decodes_and_survives_full_postprocessing() {
         use jpeg_encoder::{ColorType, Encoder, SamplingFactor};
 
-        let side = 736usize;
+        let side = 256usize;
         let encode_j444 = |src: &[u8]| -> Vec<u8> {
             let mut jpg = Vec::new();
             let mut enc = Encoder::new(&mut jpg, 90);
@@ -1274,14 +1274,14 @@ mod tests {
         let mut decoded0 = vec![0u8; side * side * 3];
         let mut decoded1 = vec![0u8; side * side * 3];
 
-        // Benchmark decode speed across 10 passes of 736x736 JPEG 4:4:4.
+        // Benchmark decode speed across 10 passes of 256x256 JPEG 4:4:4.
         let t0 = Instant::now();
         for _ in 0..10 {
             assert!(decode_jpeg_into(&jpg0, side as u16, &mut decoded0));
         }
         let decode_avg_ms = t0.elapsed().as_secs_f64() * 1000.0 / 10.0;
         eprintln!(
-            "PC2 zune-jpeg 4:4:4 Q90 736x736 ({} bytes) decode avg: {decode_avg_ms:.2} ms",
+            "PC2 zune-jpeg 4:4:4 Q90 256x256 ({} bytes) decode avg: {decode_avg_ms:.2} ms",
             jpg0.len()
         );
 
@@ -1323,8 +1323,8 @@ mod tests {
         assert_eq!(meta.sender_age_us, 12_000);
         assert_eq!(meta.receipt_at.unwrap() - meta.estimated_sample_time(), Duration::from_millis(12));
 
-        // Verify full chroma preservation + PC2 post-processing (grade + TemporalMemory CMC).
-        let center_px = ((340 * side + (340 - 32 + 20)) * 3) as usize;
+        // Verify full chroma preservation + PC2 post-processing (grade + stateless target selection).
+        let center_px = ((120 * side + (120 - 32 + 20)) * 3) as usize;
         assert!(
             decoded1[center_px] > 190 && decoded1[center_px + 1] < 80,
             "4:4:4 JPEG must keep crisp red chroma edge, got {:?}",
@@ -1336,18 +1336,15 @@ mod tests {
         crate::grade::apply(&mut decoded0, side, &cond, &mut ws);
         crate::grade::apply(&mut decoded1, side, &cond, &mut ws);
 
-        let mut mem = crate::memory::TemporalMemory::new(
-            side as u32,
-            crate::config::MemoryConfig::default(),
-            crate::config::DetectionConfig::default(),
-        );
+        let target_cfg = crate::config::TargetingConfig::default();
+        let det_cfg = crate::config::DetectionConfig::default();
         let d0 = crate::classify::FrameDetections::default();
-        assert!(mem.update(&decoded0, side, 16_000, 2560, 1440, (0, 0), false, &d0).is_none());
+        assert!(crate::classify::select_target(side as u32, &target_cfg, &det_cfg, &d0).is_none());
         let d1 = crate::classify::FrameDetections {
             bodies: vec![crate::classify::BodyCandidate {
                 bounds: crate::types::Rect {
-                    x: 310.0,
-                    y: 310.0,
+                    x: 100.0,
+                    y: 83.0,
                     w: 40.0,
                     h: 90.0,
                 },
@@ -1359,7 +1356,7 @@ mod tests {
             }],
             ..Default::default()
         };
-        let out = mem.update(&decoded1, side, 32_000, 2560, 1440, (0, 0), false, &d1);
-        assert!(out.is_some(), "graded decoded JPEG frame must track cleanly through TemporalMemory");
+        let out = crate::classify::select_target(side as u32, &target_cfg, &det_cfg, &d1);
+        assert!(out.is_some(), "graded decoded JPEG frame must select target cleanly");
     }
 }
