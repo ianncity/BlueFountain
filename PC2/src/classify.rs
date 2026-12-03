@@ -1417,8 +1417,8 @@ mod tests {
         let cfg = TargetingConfig::default();
         let det_cfg = DetectionConfig::default();
         let outside = BodyCandidate {
-            bounds: Rect { x: 185.0, y: 108.0, w: 30.0, h: 40.0 },
-            head: Some(Rect { x: 190.0, y: 118.0, w: 20.0, h: 20.0 }), // center (200, 128) -> dist 72px > 64px
+            bounds: Rect { x: 215.0, y: 108.0, w: 30.0, h: 40.0 },
+            head: Some(Rect { x: 220.0, y: 118.0, w: 20.0, h: 20.0 }), // center (230, 128) -> dist 102px > 96px
             torso: None,
             legs_count: 0,
             legs: [Rect::default(); 2],

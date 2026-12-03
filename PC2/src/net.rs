@@ -1038,6 +1038,7 @@ mod tests {
 
         for &(name, true_cpp, jitter, moving) in &[
             ("e2e_sit_exact_hidlag", 1.15f32, 2.0f32, false),
+            ("e2e_sit_live_box_jitter", 1.15f32, 3.2f32, false),
             ("e2e_sit_fast_cpp0.65", 0.65f32, 1.8f32, false),
             ("e2e_sit_slow_cpp2.00", 2.00f32, 1.8f32, false),
             ("e2e_move_stop_reverse", 1.15f32, 1.8f32, true),
@@ -1150,9 +1151,11 @@ mod tests {
                 final_cpp.x, final_cpp.y
             );
             if !moving {
-                assert!(rms <= 2.2, "{name}: sitting RMS too high ({rms:.2}px)");
+                let rms_limit = if jitter > 2.5 { 2.6 } else { 2.2 };
+                assert!(rms <= rms_limit, "{name}: sitting RMS too high ({rms:.2}px)");
                 assert!(p95 <= 4.5, "{name}: sitting p95 too high ({p95:.2}px)");
-                assert!(flips <= 4, "{name}: excessive reversals ({flips})");
+                let max_flips = if jitter > 2.5 { 2 } else { 4 };
+                assert!(flips <= max_flips, "{name}: excessive reversals ({flips})");
             } else {
                 assert!(rms <= 5.5, "{name}: moving/stop/reverse RMS too high ({rms:.2}px)");
                 assert!(p95 <= 9.5, "{name}: moving/stop/reverse p95 too high ({p95:.2}px)");

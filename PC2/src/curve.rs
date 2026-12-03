@@ -62,6 +62,7 @@ pub struct CurveSession<'a> {
     started: bool,
     emitted_motion: bool,
     on_target: bool,
+    exit_confirm_streak: u8,
     compress_idle: bool,
     recoil_in_plan: bool,
     static_bias: Vec2,
@@ -169,6 +170,7 @@ impl<'a> CurveSession<'a> {
             started: false,
             emitted_motion: false,
             on_target: false,
+            exit_confirm_streak: 0,
             compress_idle: false,
             recoil_in_plan: false,
             static_bias: Vec2::default(),
@@ -201,6 +203,7 @@ impl<'a> CurveSession<'a> {
         self.started = false;
         self.emitted_motion = false;
         self.on_target = false;
+        self.exit_confirm_streak = 0;
         self.compress_idle = false;
         self.recoil_in_plan = false;
         self.static_bias = Vec2::default();
@@ -396,9 +399,19 @@ impl<'a> CurveSession<'a> {
         } else {
             self.cfg.deadband_enter_px
         };
-        let on_target = stationary
+        let mut on_target = stationary
             && firing_drift.abs() < 1.0
             && radius_px <= f64::from(threshold);
+        if self.on_target && !on_target && stationary && firing_drift.abs() < 1.0 {
+            if radius_px <= 4.5 && self.exit_confirm_streak == 0 {
+                self.exit_confirm_streak = 1;
+                on_target = true;
+            } else {
+                self.exit_confirm_streak = 0;
+            }
+        } else {
+            self.exit_confirm_streak = 0;
+        }
         if on_target && !self.on_target && self.started {
             // The native planner has already committed through the end of the
             // buffered segment. Cancel those reports and resume at its boundary.

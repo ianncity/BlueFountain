@@ -302,11 +302,11 @@ impl FrameKinematics {
                             }
                             (0.0, 0.0)
                         };
-                        let short_v = span_vel(short_ref, 5.2);
+                        let short_v = span_vel(short_ref, 5.6);
                         let (meas_vx, meas_vy) = if short_v.0 != 0.0 || short_v.1 != 0.0 {
                             short_v
                         } else {
-                            span_vel(long_ref, 4.8)
+                            span_vel(long_ref, 5.6)
                         };
                         let inst_vx = world_dx / dt_s;
                         let inst_vy = world_dy / dt_s;

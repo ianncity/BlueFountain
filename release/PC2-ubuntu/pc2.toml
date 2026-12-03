@@ -11,7 +11,7 @@ saturation = 1.22       # Moderate saturation boost (1.0 = neutral)
 
 [detection]
 model_path = "model/detector_256.onnx"
-base_conf = 0.34
+base_conf = 0.32
 relaxed_conf = 0.30
 relax_frames = 8
 infer_threads = 2
@@ -21,8 +21,8 @@ torso_frac = 0.34
 legs_frac = 0.72
 
 [targeting]
-# Maximum target acquisition radius from center crosshair (64 px radius = 128x128 circle):
-max_acquire_px = 64.0
+# Maximum target acquisition radius from center crosshair (96 px radius = 192x192 circle):
+max_acquire_px = 96.0
 # HID counts per capture pixel [x, y]:
 counts_per_px = [1.15, 1.15]
 # Disable tracking for N ms whenever the model detects a "kill" box:

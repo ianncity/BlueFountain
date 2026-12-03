@@ -105,7 +105,7 @@ impl Default for DetectionConfig {
     fn default() -> Self {
         Self {
             model_path: "model/detector_256.onnx".to_owned(),
-            base_conf: 0.34,
+            base_conf: 0.32,
             relaxed_conf: 0.30,
             relax_frames: 8,
             infer_threads: 2,
@@ -119,7 +119,7 @@ impl Default for DetectionConfig {
 impl Default for TargetingConfig {
     fn default() -> Self {
         Self {
-            max_acquire_px: 64.0,
+            max_acquire_px: 96.0,
             counts_per_px: [1.15, 1.15],
             kill_disable_ms: 1000,
         }
@@ -287,7 +287,7 @@ mod tests {
         assert_eq!(cfg.makcu.gate_button, "side1");
         assert_eq!(cfg.makcu.mouse_scale, 100);
         assert_eq!(cfg.makcu.force_poll_hz, 0);
-        assert!((cfg.detection.base_conf - 0.34).abs() < 1e-6);
+        assert!((cfg.detection.base_conf - 0.32).abs() < 1e-6);
         assert!((cfg.detection.relaxed_conf - 0.30).abs() < 1e-6);
         assert!((cfg.curve.speed_scale - 1.50).abs() < 1e-6);
 
