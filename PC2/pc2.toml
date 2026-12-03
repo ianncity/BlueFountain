@@ -31,8 +31,8 @@ kill_disable_ms = 1000
 [curve]
 # ABCurves commitment interval in milliseconds (8, 16, or 32):
 commitment_ms = 8
-# Trajectory playback speed multiplier (1.30 = ~30% faster movement):
-speed_scale = 1.30
+# Trajectory playback speed multiplier (1.50 = +50% faster movement):
+speed_scale = 1.50
 # Nominal perspective HFOV seed in degrees for pixel->angular conversion (adaptive via X/Y scale):
 seed_hfov_deg = 83.0
 # Stationary entry and exit thresholds in capture pixels.

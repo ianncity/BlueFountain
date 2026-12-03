@@ -15,7 +15,7 @@ const PI_F64: f64 = std::f64::consts::PI;
 const STATIONARY_SPEED_PX_S: f32 = 45.0;
 const MAX_PREDICTION_MS: f32 = 220.0;
 const MAX_STARTUP_SILENT_SAMPLES: usize = 80;
-// Lowered from 45ms -> 37ms (~30% lower onset alongside 1.30x playback).
+// Lowered from 45ms -> 37ms (~30% lower onset alongside 1.50x default playback).
 const ACQUISITION_BUDGET_MS: usize = 37;
 
 /// Target payload fed from vision thread to `CurveSession`.
@@ -281,7 +281,15 @@ impl<'a> CurveSession<'a> {
         }
 
         let speed_t = ((radius_px - 6.0) / 14.0).clamp(0.0, 1.0);
-        self.target_speed_scale = 1.0 + (f64::from(self.cfg.speed_scale) - 1.0) * speed_t;
+        // Taper speed boosts back toward 1.0x when frame delay exceeds 90ms so blind lag spikes do not overshoot.
+        let frame_age_ms = frame_age_us.max(0) as f64 * 0.001;
+        let latency_t = (1.0 - (frame_age_ms - 90.0) / 30.0).clamp(0.0, 1.0);
+        let boost = f64::from(self.cfg.speed_scale) - 1.0;
+        self.target_speed_scale = if boost > 0.0 {
+            1.0 + boost * speed_t * latency_t
+        } else {
+            f64::from(self.cfg.speed_scale)
+        };
 
         if stationary && firing_drift.abs() < 1.0 && radius_px < 16.0 {
             let limit = 6.0 / common_to_px;

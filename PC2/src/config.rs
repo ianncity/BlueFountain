@@ -130,7 +130,7 @@ impl Default for CurveConfig {
     fn default() -> Self {
         Self {
             commitment_ms: 8,
-            speed_scale: 1.30,
+            speed_scale: 1.50,
             seed_hfov_deg: 83.0,
             deadband_enter_px: 1.5,
             deadband_exit_px: 2.75,
@@ -289,7 +289,7 @@ mod tests {
         assert_eq!(cfg.makcu.force_poll_hz, 0);
         assert!((cfg.detection.base_conf - 0.37).abs() < 1e-6);
         assert!((cfg.detection.relaxed_conf - 0.33).abs() < 1e-6);
-        assert!((cfg.curve.speed_scale - 1.30).abs() < 1e-6);
+        assert!((cfg.curve.speed_scale - 1.50).abs() < 1e-6);
 
         let mut clamped: Config = toml::from_str(
             r#"
