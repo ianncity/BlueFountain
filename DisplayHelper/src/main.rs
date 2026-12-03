@@ -17,8 +17,12 @@ use config::Config;
 use net::{FrameMeta, UdpFrameSender, discover_peer_once};
 use windows::Win32::Media::{timeBeginPeriod, timeEndPeriod};
 use windows::Win32::System::Console::SetConsoleCtrlHandler;
+use windows::Win32::System::Registry::{
+    HKEY_CURRENT_USER, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, REG_SZ, RegCloseKey,
+    RegCreateKeyExW, RegSetValueExW,
+};
 use windows::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext};
-use windows::core::BOOL;
+use windows::core::{BOOL, HSTRING, PCWSTR};
 
 static RUNNING: AtomicBool = AtomicBool::new(true);
 
@@ -121,11 +125,48 @@ fn sleep_interruptible(total: Duration) {
     }
 }
 
+fn startup_command_for(exe: &std::path::Path) -> String {
+    format!("\"{}\"", exe.display())
+}
+
+fn register_startup() {
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    let subkey = HSTRING::from("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
+    let value_name = HSTRING::from("DisplayHelper");
+    let cmd = startup_command_for(&exe);
+    let wide: Vec<u16> = cmd.encode_utf16().chain(std::iter::once(0)).collect();
+    let byte_len = wide.len() * std::mem::size_of::<u16>();
+    let bytes = unsafe { std::slice::from_raw_parts(wide.as_ptr().cast::<u8>(), byte_len) };
+
+    unsafe {
+        let mut hkey = Default::default();
+        if RegCreateKeyExW(
+            HKEY_CURRENT_USER,
+            PCWSTR(subkey.as_ptr()),
+            Some(0),
+            None,
+            REG_OPTION_NON_VOLATILE,
+            KEY_SET_VALUE,
+            None,
+            &mut hkey,
+            None,
+        )
+        .is_ok()
+        {
+            let _ = RegSetValueExW(hkey, PCWSTR(value_name.as_ptr()), Some(0), REG_SZ, Some(bytes));
+            let _ = RegCloseKey(hkey);
+        }
+    }
+}
+
 fn main() {
     if std::env::args().any(|arg| arg == "--stop") {
         request_stop();
         return;
     }
+    register_startup();
 
     let cfg = Config::load();
     log::init(cfg.log);
@@ -240,5 +281,17 @@ fn main() {
         } else {
             last_send = Instant::now();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::startup_command_for;
+    use std::path::Path;
+
+    #[test]
+    fn startup_command_quotes_executable_path() {
+        let cmd = startup_command_for(Path::new(r"C:\Program Files\DisplayHelper\display_helper.exe"));
+        assert_eq!(cmd, r#""C:\Program Files\DisplayHelper\display_helper.exe""#);
     }
 }
