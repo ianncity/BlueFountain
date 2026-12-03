@@ -11,8 +11,8 @@ saturation = 1.22       # Moderate saturation boost (1.0 = neutral)
 
 [detection]
 model_path = "model/detector_256.onnx"
-base_conf = 0.32
-relaxed_conf = 0.28
+base_conf = 0.37
+relaxed_conf = 0.33
 relax_frames = 8
 infer_threads = 2
 # Part priority ratios inside a grouped figure box if a specific part box is missing:
@@ -31,6 +31,8 @@ kill_disable_ms = 1000
 [curve]
 # ABCurves commitment interval in milliseconds (8, 16, or 32):
 commitment_ms = 8
+# Trajectory playback speed multiplier (1.30 = ~30% faster movement):
+speed_scale = 1.30
 # Nominal perspective HFOV seed in degrees for pixel->angular conversion (adaptive via X/Y scale):
 seed_hfov_deg = 83.0
 # Stationary entry and exit thresholds in capture pixels.

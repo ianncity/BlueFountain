@@ -56,6 +56,7 @@ pub struct TargetingConfig {
 #[serde(default)]
 pub struct CurveConfig {
     pub commitment_ms: u32,
+    pub speed_scale: f32,
     pub seed_hfov_deg: f32,
     pub deadband_enter_px: f32,
     pub deadband_exit_px: f32,
@@ -104,8 +105,8 @@ impl Default for DetectionConfig {
     fn default() -> Self {
         Self {
             model_path: "model/detector_256.onnx".to_owned(),
-            base_conf: 0.32,
-            relaxed_conf: 0.28,
+            base_conf: 0.37,
+            relaxed_conf: 0.33,
             relax_frames: 8,
             infer_threads: 2,
             head_frac: 0.14,
@@ -129,6 +130,7 @@ impl Default for CurveConfig {
     fn default() -> Self {
         Self {
             commitment_ms: 8,
+            speed_scale: 1.30,
             seed_hfov_deg: 83.0,
             deadband_enter_px: 1.5,
             deadband_exit_px: 2.75,
@@ -254,6 +256,11 @@ impl Config {
             8 | 16 | 32 => self.curve.commitment_ms,
             _ => CurveConfig::default().commitment_ms,
         };
+        self.curve.speed_scale = if self.curve.speed_scale.is_finite() {
+            self.curve.speed_scale.clamp(0.5, 2.5)
+        } else {
+            CurveConfig::default().speed_scale
+        };
         self.curve.seed_hfov_deg = self.curve.seed_hfov_deg.clamp(30.0, 140.0);
         self.makcu.mouse_scale = self.makcu.mouse_scale.clamp(1, 255);
         self.makcu.force_poll_hz = self.makcu.force_poll_hz.min(1000);
@@ -280,11 +287,16 @@ mod tests {
         assert_eq!(cfg.makcu.gate_button, "side1");
         assert_eq!(cfg.makcu.mouse_scale, 100);
         assert_eq!(cfg.makcu.force_poll_hz, 0);
+        assert!((cfg.detection.base_conf - 0.37).abs() < 1e-6);
+        assert!((cfg.detection.relaxed_conf - 0.33).abs() < 1e-6);
+        assert!((cfg.curve.speed_scale - 1.30).abs() < 1e-6);
 
         let mut clamped: Config = toml::from_str(
             r#"
             [targeting]
             kill_disable_ms = 25000
+            [curve]
+            speed_scale = 9.0
             [makcu]
             mouse_scale = -10
             force_poll_hz = 4000
@@ -294,6 +306,7 @@ mod tests {
         clamped.clamp();
         assert_eq!(cfg.targeting.kill_disable_ms, 1000);
         assert_eq!(clamped.targeting.kill_disable_ms, 10_000);
+        assert!((clamped.curve.speed_scale - 2.5).abs() < 1e-6);
         assert_eq!(clamped.makcu.mouse_scale, 1);
         assert_eq!(clamped.makcu.force_poll_hz, 1000);
     }

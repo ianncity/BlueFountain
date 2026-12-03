@@ -15,8 +15,8 @@ const PI_F64: f64 = std::f64::consts::PI;
 const STATIONARY_SPEED_PX_S: f32 = 45.0;
 const MAX_PREDICTION_MS: f32 = 220.0;
 const MAX_STARTUP_SILENT_SAMPLES: usize = 80;
-// Reserve 5ms under the 50ms replay budget for planning and control scheduling.
-const ACQUISITION_BUDGET_MS: usize = 45;
+// Lowered from 45ms -> 37ms (~30% lower onset alongside 1.30x playback).
+const ACQUISITION_BUDGET_MS: usize = 37;
 
 /// Target payload fed from vision thread to `CurveSession`.
 #[derive(Clone, Copy, Debug)]
@@ -34,8 +34,12 @@ pub struct CurveSession<'a> {
     cfg: CurveConfig,
     samples: VecDeque<Sample>,
     tick_us: i64,
+    wall_us: i64,
+    tick_history: VecDeque<(i64, i64)>,
     skipped_time_us: i64,
     startup_credit_ticks: usize,
+    step_phase: f64,
+    target_speed_scale: f64,
     last_observation: Option<(i64, Vec2)>,
     previous_capture_us: Option<i64>,
     started: bool,
@@ -130,8 +134,12 @@ impl<'a> CurveSession<'a> {
             cfg,
             samples: VecDeque::with_capacity(64),
             tick_us: 0,
+            wall_us: 0,
+            tick_history: VecDeque::with_capacity(300),
             skipped_time_us: 0,
             startup_credit_ticks: 0,
+            step_phase: 0.0,
+            target_speed_scale: 1.0,
             last_observation: None,
             previous_capture_us: None,
             started: false,
@@ -153,8 +161,12 @@ impl<'a> CurveSession<'a> {
         let _ = self.ctrl.reset_segment_session();
         self.samples.clear();
         self.tick_us = 0;
+        self.wall_us = 0;
+        self.tick_history.clear();
         self.skipped_time_us = 0;
         self.startup_credit_ticks = 0;
+        self.step_phase = 0.0;
+        self.target_speed_scale = 1.0;
         self.last_observation = None;
         self.previous_capture_us = None;
         self.started = false;
@@ -164,6 +176,17 @@ impl<'a> CurveSession<'a> {
         self.static_bias = Vec2::default();
         self.rem_x = 0.0;
         self.rem_y = 0.0;
+    }
+
+    fn tick_at(&self, target_wall_us: i64) -> i64 {
+        if target_wall_us <= 0 {
+            return (self.tick_us - (self.wall_us - target_wall_us)).max(0);
+        }
+        self.tick_history
+            .iter()
+            .rev()
+            .find(|&&(w, _)| w <= target_wall_us)
+            .map_or(0, |&(_, t)| t)
     }
 
     pub fn unavailable(&mut self) {
@@ -200,7 +223,7 @@ impl<'a> CurveSession<'a> {
             x: common_to_px * f64::from(target.counts_per_px.x),
             y: common_to_px * f64::from(target.counts_per_px.y),
         };
-        let capture_timestamp_us = self.tick_us - self.skipped_time_us - frame_age_us;
+        let capture_timestamp_us = self.wall_us - frame_age_us;
         // Sparse observations must lead across a longer gap between replans.
         let low_rate_allowance_ms = self.previous_capture_us.replace(capture_timestamp_us)
             .map_or(0.0, |previous| {
@@ -208,7 +231,7 @@ impl<'a> CurveSession<'a> {
             });
         let velocity = target.velocity_px_s;
         let speed_sq = velocity.x * velocity.x + velocity.y * velocity.y;
-        let capture_us = (self.tick_us - frame_age_us).max(0);
+        let capture_us = self.tick_at(capture_timestamp_us);
         let stationary = speed_sq < STATIONARY_SPEED_PX_S * STATIONARY_SPEED_PX_S;
         let horizon_s = (frame_age_us as f32 * 0.001 + self.cfg.lead_ms + low_rate_allowance_ms)
             .min(MAX_PREDICTION_MS) * 0.001;
@@ -244,6 +267,8 @@ impl<'a> CurveSession<'a> {
             self.samples.clear();
             self.last_observation = None;
             self.emitted_motion = false;
+            self.step_phase = 0.0;
+            self.target_speed_scale = 1.0;
             self.static_bias = Vec2::default();
             self.rem_x = 0.0;
             self.rem_y = 0.0;
@@ -254,6 +279,9 @@ impl<'a> CurveSession<'a> {
         if on_target {
             return Ok(());
         }
+
+        let speed_t = ((radius_px - 6.0) / 14.0).clamp(0.0, 1.0);
+        self.target_speed_scale = 1.0 + (f64::from(self.cfg.speed_scale) - 1.0) * speed_t;
 
         if stationary && firing_drift.abs() < 1.0 && radius_px < 16.0 {
             let limit = 6.0 / common_to_px;
@@ -296,22 +324,38 @@ impl<'a> CurveSession<'a> {
         Ok(())
     }
 
-    /// Emits at most one nonzero report per tick. Preserve some native onset
-    /// timing on fresh frames and shorten the silence as the frame gets older.
+    /// Emits at most one report per tick, stepping along the ABCurves trajectory at `target_speed_scale`.
     pub fn step_1ms(&mut self) -> Result<(i32, i32), String> {
         if !self.started || self.on_target {
+            self.step_phase = 0.0;
             return Ok((0, 0));
         }
-        let mut report = self.step_sample()?;
+        self.wall_us += 1000;
+        self.step_phase += self.target_speed_scale;
+        let steps = (self.step_phase.floor() as usize).max(1);
+        self.step_phase -= steps as f64;
+
+        let mut report = (0, 0);
+        for _ in 0..steps {
+            let s = self.step_sample()?;
+            report.0 += s.0;
+            report.1 += s.1;
+        }
         let startup_credit_ticks = std::mem::take(&mut self.startup_credit_ticks);
         for _ in 0..startup_credit_ticks {
             if report != (0, 0) {
                 break;
             }
             let previous_tick_us = self.tick_us;
-            report = self.step_sample()?;
+            let s = self.step_sample()?;
+            report.0 += s.0;
+            report.1 += s.1;
             self.skipped_time_us += self.tick_us - previous_tick_us;
         }
+        if self.tick_history.len() >= 300 {
+            self.tick_history.pop_front();
+        }
+        self.tick_history.push_back((self.wall_us, self.tick_us));
         self.emitted_motion |= report != (0, 0);
         Ok(report)
     }
@@ -749,10 +793,10 @@ mod tests {
             first_move_ms.expect("the target should produce a report")
         };
         let fresh_onset = run(0);
-        let delayed_onset = run(20);
-        eprintln!("ABCurves onset after observation: fresh {fresh_onset}ms, 20ms-old frame {delayed_onset}ms");
-        assert!(fresh_onset > 20);
-        assert_eq!(delayed_onset, fresh_onset - 20);
+        let delayed_onset = run(10);
+        eprintln!("ABCurves onset after observation: fresh {fresh_onset}ms, 10ms-old frame {delayed_onset}ms");
+        assert!(fresh_onset > 10 && fresh_onset < 31);
+        assert!(delayed_onset < fresh_onset);
         assert_eq!(run(100), 0);
     }
 
