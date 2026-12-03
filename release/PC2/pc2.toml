@@ -11,8 +11,8 @@ saturation = 1.22       # Moderate saturation boost (1.0 = neutral)
 
 [detection]
 model_path = "model/detector_256.onnx"
-base_conf = 0.37
-relaxed_conf = 0.33
+base_conf = 0.34
+relaxed_conf = 0.30
 relax_frames = 8
 infer_threads = 2
 # Part priority ratios inside a grouped figure box if a specific part box is missing:

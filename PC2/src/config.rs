@@ -105,8 +105,8 @@ impl Default for DetectionConfig {
     fn default() -> Self {
         Self {
             model_path: "model/detector_256.onnx".to_owned(),
-            base_conf: 0.37,
-            relaxed_conf: 0.33,
+            base_conf: 0.34,
+            relaxed_conf: 0.30,
             relax_frames: 8,
             infer_threads: 2,
             head_frac: 0.14,
@@ -287,8 +287,8 @@ mod tests {
         assert_eq!(cfg.makcu.gate_button, "side1");
         assert_eq!(cfg.makcu.mouse_scale, 100);
         assert_eq!(cfg.makcu.force_poll_hz, 0);
-        assert!((cfg.detection.base_conf - 0.37).abs() < 1e-6);
-        assert!((cfg.detection.relaxed_conf - 0.33).abs() < 1e-6);
+        assert!((cfg.detection.base_conf - 0.34).abs() < 1e-6);
+        assert!((cfg.detection.relaxed_conf - 0.30).abs() < 1e-6);
         assert!((cfg.curve.speed_scale - 1.50).abs() < 1e-6);
 
         let mut clamped: Config = toml::from_str(

@@ -28,18 +28,29 @@ pub struct ObservationTarget {
     pub firing_drift_px_s: f32,
 }
 
+#[derive(Clone, Copy, Debug)]
+struct InnovationState {
+    prev_err: Vec2,
+    prev_emitted: (i32, i32),
+    prev_wall_us: i64,
+    vel_common: Vec2,
+}
+
 /// Stateful per-session trajectory generator backed purely by `abcurves.dll` (`Planner` + `SegmentController`).
 pub struct CurveSession<'a> {
     ctrl: SegmentController<'a>,
     cfg: CurveConfig,
     samples: VecDeque<Sample>,
+    cur_sample: Option<Sample>,
+    sample_frac_rem: f64,
     tick_us: i64,
     wall_us: i64,
     tick_history: VecDeque<(i64, i64)>,
     skipped_time_us: i64,
     startup_credit_ticks: usize,
-    step_phase: f64,
     target_speed_scale: f64,
+    emitted_counts: (i32, i32),
+    innov: Option<InnovationState>,
     last_observation: Option<(i64, Vec2)>,
     previous_capture_us: Option<i64>,
     started: bool,
@@ -133,13 +144,16 @@ impl<'a> CurveSession<'a> {
             ctrl,
             cfg,
             samples: VecDeque::with_capacity(64),
+            cur_sample: None,
+            sample_frac_rem: 0.0,
             tick_us: 0,
             wall_us: 0,
             tick_history: VecDeque::with_capacity(300),
             skipped_time_us: 0,
             startup_credit_ticks: 0,
-            step_phase: 0.0,
             target_speed_scale: 1.0,
+            emitted_counts: (0, 0),
+            innov: None,
             last_observation: None,
             previous_capture_us: None,
             started: false,
@@ -160,13 +174,16 @@ impl<'a> CurveSession<'a> {
         let _ = self.ctrl.clear_pending_observations();
         let _ = self.ctrl.reset_segment_session();
         self.samples.clear();
+        self.cur_sample = None;
+        self.sample_frac_rem = 0.0;
         self.tick_us = 0;
         self.wall_us = 0;
         self.tick_history.clear();
         self.skipped_time_us = 0;
         self.startup_credit_ticks = 0;
-        self.step_phase = 0.0;
         self.target_speed_scale = 1.0;
+        self.emitted_counts = (0, 0);
+        self.innov = None;
         self.last_observation = None;
         self.previous_capture_us = None;
         self.started = false;
@@ -248,6 +265,57 @@ impl<'a> CurveSession<'a> {
         let mut error = pixels_to_common_counts(px, self.last_full_width, self.cfg.seed_hfov_deg);
         error.x -= f64::from(sent_since_frame.0) / self.device_gain.x;
         error.y += f64::from(sent_since_frame.1) / self.device_gain.y;
+
+        // World-space OneEuro smoothing on frame-to-frame innovation subtracts self-emitted counts
+        // first so detector box jitter is damped without adding lag to flicks or fast target switches.
+        if let Some(prev) = self.innov {
+            let dt_s = if self.wall_us > prev.prev_wall_us {
+                ((self.wall_us - prev.prev_wall_us) as f64 * 1e-6).clamp(0.008, 0.25)
+            } else {
+                0.033
+            };
+            let d_sent_x = self.emitted_counts.0 - prev.prev_emitted.0;
+            let d_sent_y = self.emitted_counts.1 - prev.prev_emitted.1;
+            let pred_x = prev.prev_err.x - f64::from(d_sent_x) / self.device_gain.x;
+            let pred_y = prev.prev_err.y + f64::from(d_sent_y) / self.device_gain.y;
+            let innov_x = error.x - pred_x;
+            let innov_y = error.y - pred_y;
+            let innov_px = (innov_x * innov_x + innov_y * innov_y).sqrt() * common_to_px;
+            if innov_px < 9.0 {
+                let raw_vx = innov_x / dt_s;
+                let raw_vy = innov_y / dt_s;
+                let alpha_d = smoothing_alpha(dt_s, 5.5);
+                let vx = prev.vel_common.x + alpha_d * (raw_vx - prev.vel_common.x);
+                let vy = prev.vel_common.y + alpha_d * (raw_vy - prev.vel_common.y);
+                let smoothed_speed_px_s = (vx * vx + vy * vy).sqrt() * common_to_px;
+                let step_excess_px_s = (innov_px - 3.8).max(0.0) / dt_s;
+                let cutoff = 1.5 + 0.14 * smoothed_speed_px_s.max(step_excess_px_s);
+                let alpha = smoothing_alpha(dt_s, cutoff);
+                error.x = pred_x + alpha * innov_x;
+                error.y = pred_y + alpha * innov_y;
+                self.innov = Some(InnovationState {
+                    prev_err: error,
+                    prev_emitted: self.emitted_counts,
+                    prev_wall_us: self.wall_us,
+                    vel_common: Vec2 { x: vx, y: vy },
+                });
+            } else {
+                self.innov = Some(InnovationState {
+                    prev_err: error,
+                    prev_emitted: self.emitted_counts,
+                    prev_wall_us: self.wall_us,
+                    vel_common: Vec2::default(),
+                });
+            }
+        } else {
+            self.innov = Some(InnovationState {
+                prev_err: error,
+                prev_emitted: self.emitted_counts,
+                prev_wall_us: self.wall_us,
+                vel_common: Vec2::default(),
+            });
+        }
+
         let radius_px = (error.x * error.x + error.y * error.y).sqrt() * common_to_px;
         let threshold = if self.on_target {
             self.cfg.deadband_exit_px
@@ -265,9 +333,10 @@ impl<'a> CurveSession<'a> {
                 self.tick_us = last.timestamp_us;
             }
             self.samples.clear();
+            self.cur_sample = None;
+            self.sample_frac_rem = 0.0;
             self.last_observation = None;
             self.emitted_motion = false;
-            self.step_phase = 0.0;
             self.target_speed_scale = 1.0;
             self.static_bias = Vec2::default();
             self.rem_x = 0.0;
@@ -292,26 +361,14 @@ impl<'a> CurveSession<'a> {
         };
 
         if stationary && firing_drift.abs() < 1.0 && radius_px < 16.0 {
-            let limit = 6.0 / common_to_px;
-            self.static_bias.x = (0.88 * self.static_bias.x + 0.24 * error.x).clamp(-limit, limit);
-            self.static_bias.y = (0.88 * self.static_bias.y + 0.24 * error.y).clamp(-limit, limit);
+            let limit = 4.5 / common_to_px;
+            self.static_bias.x = (0.88 * self.static_bias.x + 0.14 * error.x).clamp(-limit, limit);
+            self.static_bias.y = (0.88 * self.static_bias.y + 0.14 * error.y).clamp(-limit, limit);
         } else {
             self.static_bias = Vec2::default();
         }
         error.x += self.static_bias.x;
         error.y += self.static_bias.y;
-
-        // Keep the initial surge responsive. With fresh feedback, plan only
-        // part of the remaining stationary approach before the next correction.
-        if self.emitted_motion
-            && stationary
-            && frame_age_us < 30_000
-            && firing_drift.abs() < 1.0
-            && radius_px >= 16.0
-        {
-            error.x *= 0.65;
-            error.y *= 0.65;
-        }
 
         if self.last_observation.is_some_and(|(last_capture, last)| {
             last_capture == capture_us && last.x == error.x && last.y == error.y
@@ -332,64 +389,88 @@ impl<'a> CurveSession<'a> {
         Ok(())
     }
 
-    /// Emits at most one report per tick, stepping along the ABCurves trajectory at `target_speed_scale`.
+    /// Emits at most one report per tick, smoothly advancing ABCurves playback at `target_speed_scale`.
     pub fn step_1ms(&mut self) -> Result<(i32, i32), String> {
         if !self.started || self.on_target {
-            self.step_phase = 0.0;
             return Ok((0, 0));
         }
         self.wall_us += 1000;
-        self.step_phase += self.target_speed_scale;
-        let steps = (self.step_phase.floor() as usize).max(1);
-        self.step_phase -= steps as f64;
-
-        let mut report = (0, 0);
-        for _ in 0..steps {
-            let s = self.step_sample()?;
-            report.0 += s.0;
-            report.1 += s.1;
+        let mut budget = self.target_speed_scale.max(0.1);
+        while budget > 1e-9 {
+            let take = self.consume_sample_fraction(budget)?;
+            if take <= 0.0 {
+                break;
+            }
+            budget -= take;
         }
+        let mut report = self.drain_rounded_counts();
         let startup_credit_ticks = std::mem::take(&mut self.startup_credit_ticks);
         for _ in 0..startup_credit_ticks {
             if report != (0, 0) {
                 break;
             }
             let previous_tick_us = self.tick_us;
-            let s = self.step_sample()?;
-            report.0 += s.0;
-            report.1 += s.1;
+            let _ = self.consume_sample_fraction(1.0)?;
+            let extra = self.drain_rounded_counts();
+            report.0 += extra.0;
+            report.1 += extra.1;
             self.skipped_time_us += self.tick_us - previous_tick_us;
         }
         if self.tick_history.len() >= 300 {
             self.tick_history.pop_front();
         }
         self.tick_history.push_back((self.wall_us, self.tick_us));
+        self.emitted_counts.0 += report.0;
+        self.emitted_counts.1 += report.1;
         self.emitted_motion |= report != (0, 0);
         Ok(report)
     }
 
-    fn step_sample(&mut self) -> Result<(i32, i32), String> {
-        if self.samples.is_empty() {
-            let seg = self
-                .ctrl
-                .next_segment()
-                .map_err(|e| format!("next_segment: {e}"))?;
-            self.segment_gain = self.device_gain;
-            self.samples.extend(seg.samples().iter().copied());
+    fn consume_sample_fraction(&mut self, budget: f64) -> Result<f64, String> {
+        if self.cur_sample.is_none() {
+            if self.samples.is_empty() {
+                let seg = self
+                    .ctrl
+                    .next_segment()
+                    .map_err(|e| format!("next_segment: {e}"))?;
+                self.segment_gain = self.device_gain;
+                self.samples.extend(seg.samples().iter().copied());
+            }
+            if let Some(sample) = self.samples.pop_front() {
+                self.cur_sample = Some(sample);
+                self.sample_frac_rem = 1.0;
+                self.tick_us = sample.timestamp_us;
+            } else {
+                return Ok(0.0);
+            }
         }
-        let Some(sample) = self.samples.pop_front() else {
-            return Ok((0, 0));
+        let Some(sample) = self.cur_sample else {
+            return Ok(0.0);
         };
-        self.tick_us = sample.timestamp_us;
-        self.rem_x += sample.displacement.x * self.segment_gain.x;
-        self.rem_y -= sample.displacement.y * self.segment_gain.y;
+        let take = budget.min(self.sample_frac_rem);
+        self.rem_x += sample.displacement.x * self.segment_gain.x * take;
+        self.rem_y -= sample.displacement.y * self.segment_gain.y * take;
+        self.sample_frac_rem -= take;
+        if self.sample_frac_rem <= 1e-9 {
+            self.cur_sample = None;
+            self.sample_frac_rem = 0.0;
+        }
+        Ok(take)
+    }
 
+    fn drain_rounded_counts(&mut self) -> (i32, i32) {
         let ix = (self.rem_x.round() as i32).clamp(-512, 512);
         let iy = (self.rem_y.round() as i32).clamp(-512, 512);
         self.rem_x -= ix as f64;
         self.rem_y -= iy as f64;
-        Ok((ix, iy))
+        (ix, iy)
     }
+}
+
+#[inline]
+fn smoothing_alpha(dt_s: f64, cutoff_hz: f64) -> f64 {
+    let rc = 1.0 / (2.0 * PI_F64 * cutoff_hz);
+    dt_s / (dt_s + rc)
 }
 
 #[inline]
@@ -1046,4 +1127,93 @@ mod tests {
         assert!(moved, "trajectory should engage cleanly once target becomes visible");
     }
 
+    #[test]
+    #[ignore = "loads bundled abcurves library"]
+    fn noisy_live_jitter_replay() {
+        prepare_test_abcurves_lib();
+        let cfg = CurveConfig::default();
+        let model = CurveSession::load_model(cfg.commitment_ms, None).unwrap();
+        let cpp = [1.15f32, 1.15];
+        for (label, start, vel) in [
+            ("flick+settle", Point::new(42.0, -14.0), Point::default()),
+            ("near+settle", Point::new(5.0, -3.0), Point::default()),
+            ("strafe", Point::new(28.0, -6.0), Point::new(110.0, 25.0)),
+        ] {
+            let mut planner = CurveSession::create_planner(&model, 17).unwrap();
+            let mut session = CurveSession::new(&mut planner, cfg.clone()).unwrap();
+            let mut hist = vec![(0i32, 0i32); 1500];
+            let mut pos = (0i32, 0i32);
+            let mut errs = Vec::new();
+            let mut sign_flips = 0usize;
+            let mut prev_sign_x = 0i32;
+            let mut prev_dx = 0i32;
+            let mut max_ddx = 0i32;
+            let mut first_dwell = None;
+            let delay = 18usize;
+            for ms in 0..1500usize {
+                hist[ms] = pos;
+                let tx = start.x + vel.x * (ms as f32 * 0.001);
+                let ty = start.y + vel.y * (ms as f32 * 0.001);
+                if ms >= delay && (ms - delay) % 33 == 0 {
+                    let cap_ms = ms - delay;
+                    let cpos = hist[cap_ms];
+                    let n = [0.0f32, 2.3, -1.8, 1.1, -2.4, 1.7, -1.2][cap_ms / 33 % 7];
+                    let err_px = Point::new(
+                        (start.x + vel.x * (cap_ms as f32 * 0.001)) - cpos.0 as f32 / cpp[0] + n,
+                        (start.y + vel.y * (cap_ms as f32 * 0.001)) - cpos.1 as f32 / cpp[1] - n * 0.75,
+                    );
+                    session.observe_frame(
+                        ObservationTarget {
+                            error_px: err_px,
+                            counts_per_px: Point::new(cpp[0], cpp[1]),
+                            full_width: 2560,
+                            velocity_px_s: Point::default(),
+                            firing_drift_px_s: 0.0,
+                        },
+                        (pos.0 - cpos.0, pos.1 - cpos.1),
+                        delay as i64 * 1000,
+                    ).unwrap();
+                }
+                let (dx, dy) = session.step_1ms().unwrap();
+                pos.0 += dx;
+                pos.1 += dy;
+                let e = Point::new(tx, ty).dist(Point::new(pos.0 as f32 / cpp[0], pos.1 as f32 / cpp[1]));
+                if e <= 4.0 {
+                    first_dwell.get_or_insert(ms);
+                }
+                if ms >= 500 {
+                    errs.push(e);
+                    let sx = dx.signum();
+                    if sx != 0 && prev_sign_x != 0 && sx != prev_sign_x {
+                        sign_flips += 1;
+                    }
+                    if sx != 0 {
+                        prev_sign_x = sx;
+                    }
+                    max_ddx = max_ddx.max((dx - prev_dx).abs());
+                }
+                prev_dx = dx;
+            }
+            let rms = (errs.iter().map(|v| v * v).sum::<f32>() / errs.len() as f32).sqrt();
+            errs.sort_by(f32::total_cmp);
+            let p95 = errs[errs.len() * 95 / 100];
+            let max = *errs.last().unwrap();
+            eprintln!(
+                "LIVE[{label}]: first={first_dwell:?}ms rms={rms:.2}px p95={p95:.2}px max={max:.2}px flips/s={:.1} max_ddx={max_ddx}",
+                sign_flips as f32
+            );
+            assert!(
+                sign_flips <= 3,
+                "LIVE[{label}] excessive direction reversals ({sign_flips}/s)"
+            );
+            if vel.x == 0.0 && vel.y == 0.0 {
+                assert!(
+                    p95 <= 4.5,
+                    "LIVE[{label}] settled p95 error too large ({p95:.2}px)"
+                );
+            } else {
+                assert!(rms <= 8.5, "LIVE[{label}] strafe rms too large ({rms:.2}px)");
+            }
+        }
+    }
 }
